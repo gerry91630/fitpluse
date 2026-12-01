@@ -6,6 +6,7 @@ views_health.py
 """
 
 from datetime import datetime
+import inspect
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -14,6 +15,12 @@ import streamlit as st
 import ai_service
 import analytics
 import database
+
+_HAS_CONTAINER_KEY = "key" in inspect.signature(st.container).parameters
+
+
+def _hrow(key: str):
+    return st.container(key=key) if _HAS_CONTAINER_KEY else st.container()
 
 
 def _add_sd_lines(fig: go.Figure, stats: dict, unit: str = "") -> None:
@@ -39,23 +46,24 @@ def render_health_hub(api_key: str = "") -> None:
     if "health_tab" not in st.session_state:
         st.session_state["health_tab"] = "body"
 
-    t1, t2 = st.columns(2)
-    if t1.button(
-        "⚖️ 身體與晨間心率",
-        use_container_width=True,
-        type="primary" if st.session_state["health_tab"] == "body" else "secondary",
-        key="hub_tab_body",
-    ):
-        st.session_state["health_tab"] = "body"
-        st.rerun()
-    if t2.button(
-        "🌙 睡眠監控 (Redmi Watch 4)",
-        use_container_width=True,
-        type="primary" if st.session_state["health_tab"] == "sleep" else "secondary",
-        key="hub_tab_sleep",
-    ):
-        st.session_state["health_tab"] = "sleep"
-        st.rerun()
+    with _hrow("fp_row_health_hub"):
+        t1, t2 = st.columns(2)
+        if t1.button(
+            "⚖️ 身體心率",
+            use_container_width=True,
+            type="primary" if st.session_state["health_tab"] == "body" else "secondary",
+            key="hub_tab_body",
+        ):
+            st.session_state["health_tab"] = "body"
+            st.rerun()
+        if t2.button(
+            "🌙 睡眠監控",
+            use_container_width=True,
+            type="primary" if st.session_state["health_tab"] == "sleep" else "secondary",
+            key="hub_tab_sleep",
+        ):
+            st.session_state["health_tab"] = "sleep"
+            st.rerun()
 
     st.write("")
     if st.session_state["health_tab"] == "body":
@@ -98,17 +106,17 @@ def render_body_hr_module() -> None:
                 st.warning(f"⚠️ {summary_txt}\n\n{sd_eval['detail']}")
             else:
                 st.success(f"✅ {summary_txt}")
-
-        b1, b2, b3 = st.columns(3)
-        if b1.button("📋 歷史紀錄", use_container_width=True, type="primary" if st.session_state["body_sub_view"] == "list" else "secondary", key="b_sub_list"):
-            st.session_state["body_sub_view"] = "list"
-            st.rerun()
-        if b2.button("➕ 寫紀錄", use_container_width=True, type="primary" if st.session_state["body_sub_view"] == "add" else "secondary", key="b_sub_add"):
-            st.session_state["body_sub_view"] = "add"
-            st.rerun()
-        if b3.button("📈 看趨勢圖", use_container_width=True, type="primary" if st.session_state["body_sub_view"] == "chart" else "secondary", key="b_sub_chart"):
-            st.session_state["body_sub_view"] = "chart"
-            st.rerun()
+        with _hrow("fp_row_body_sub"):
+            b1, b2, b3 = st.columns(3)
+            if b1.button("📋 紀錄", use_container_width=True, type="primary" if st.session_state["body_sub_view"] == "list" else "secondary", key="b_sub_list"):
+                st.session_state["body_sub_view"] = "list"
+                st.rerun()
+            if b2.button("➕ 寫紀錄", use_container_width=True, type="primary" if st.session_state["body_sub_view"] == "add" else "secondary", key="b_sub_add"):
+                st.session_state["body_sub_view"] = "add"
+                st.rerun()
+            if b3.button("📈 趨勢圖", use_container_width=True, type="primary" if st.session_state["body_sub_view"] == "chart" else "secondary", key="b_sub_chart"):
+                st.session_state["body_sub_view"] = "chart"
+                st.rerun()
 
     sub = st.session_state["body_sub_view"]
 
@@ -262,17 +270,17 @@ def render_sleep_module(api_key: str = "") -> None:
                         st.success(ev["short_label"])
                 else:
                     st.metric(title, f"{val}{unit}" if val is not None else "--", "需 2 筆建立標準差")
-
-        b1, b2, b3 = st.columns(3)
-        if b1.button("🛏️ 單日詳情", use_container_width=True, type="primary" if st.session_state["sleep_sub_view"] == "overview" else "secondary", key="s_sub_ov"):
-            st.session_state["sleep_sub_view"] = "overview"
-            st.rerun()
-        if b2.button("➕ 寫紀錄 / AI截圖", use_container_width=True, type="primary" if st.session_state["sleep_sub_view"] == "add" else "secondary", key="s_sub_add"):
-            st.session_state["sleep_sub_view"] = "add"
-            st.rerun()
-        if b3.button("📈 看睡眠趨勢", use_container_width=True, type="primary" if st.session_state["sleep_sub_view"] == "chart" else "secondary", key="s_sub_chart"):
-            st.session_state["sleep_sub_view"] = "chart"
-            st.rerun()
+        with _hrow("fp_row_sleep_sub"):
+            b1, b2, b3 = st.columns(3)
+            if b1.button("🛏️ 詳情", use_container_width=True, type="primary" if st.session_state["sleep_sub_view"] == "overview" else "secondary", key="s_sub_ov"):
+                st.session_state["sleep_sub_view"] = "overview"
+                st.rerun()
+            if b2.button("➕ 寫/截圖", use_container_width=True, type="primary" if st.session_state["sleep_sub_view"] == "add" else "secondary", key="s_sub_add"):
+                st.session_state["sleep_sub_view"] = "add"
+                st.rerun()
+            if b3.button("📈 趨勢圖", use_container_width=True, type="primary" if st.session_state["sleep_sub_view"] == "chart" else "secondary", key="s_sub_chart"):
+                st.session_state["sleep_sub_view"] = "chart"
+                st.rerun()
 
     sub = st.session_state["sleep_sub_view"]
 
