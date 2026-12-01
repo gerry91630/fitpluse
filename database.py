@@ -17,6 +17,10 @@ import requests
 
 DB_PATH = "fitpulse.db"
 
+# 重用 HTTPS TCP/TLS 連線池，大幅降低每次存取 Supabase 的延遲
+_HTTP_SESSION = requests.Session()
+_CACHE_TTL_SEC = 60
+
 DEFAULT_GOALS = {
     "target_weight": 70.0,
     "target_body_fat": 15.0,
@@ -36,6 +40,55 @@ DEFAULT_FASTING = {
     "daily_start_time": "20:00",
     "sound_enabled": True,
 }
+
+
+# ============================================================================
+# Session 記憶體快取（切換頁面與按鈕時 0 網路請求，寫入後自動失效）
+# ============================================================================
+
+def _get_cache_store() -> Optional[Dict[str, Any]]:
+    try:
+        import streamlit as st
+
+        if "_fp_db_cache" not in st.session_state:
+            st.session_state["_fp_db_cache"] = {}
+        return st.session_state["_fp_db_cache"]
+    except Exception:
+        return None
+
+
+def _cache_get(cache_key: str, ttl: int = _CACHE_TTL_SEC) -> Any:
+    store = _get_cache_store()
+    if store is None or cache_key not in store:
+        return None
+    entry = store[cache_key]
+    if time.time() - entry["ts"] > ttl:
+        store.pop(cache_key, None)
+        return None
+    data = entry["data"]
+    if isinstance(data, list):
+        return [dict(item) if isinstance(item, dict) else item for item in data]
+    if isinstance(data, dict):
+        return dict(data)
+    return data
+
+
+def _cache_set(cache_key: str, data: Any) -> None:
+    store = _get_cache_store()
+    if store is not None:
+        store[cache_key] = {"ts": time.time(), "data": data}
+
+
+def clear_cache(prefix: Optional[str] = None) -> None:
+    """清除指定前綴或全部的記憶體快取，確保資料異動後立即讀到最新狀態。"""
+    store = _get_cache_store()
+    if store is None:
+        return
+    if prefix is None:
+        store.clear()
+        return
+    for k in [k for k in list(store.keys()) if k.startswith(prefix)]:
+        store.pop(k, None)
 
 
 # ============================================================================
@@ -69,12 +122,34 @@ def _sb_headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     _, key = _get_supabase_creds()
     headers = {
         "apikey": key,
-        "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
+    # Supabase 新版金鑰 (sb_publishable_ / sb_secret_) 不是 JWT，不可放入 Authorization: Bearer；
+    # 僅舊版 JWT 金鑰 (eyJ...) 才附帶 Authorization 標頭，避免 POST 寫入被拒 (401/403)。
+    if key and not key.startswith("sb_"):
+        headers["Authorization"] = f"Bearer {key}"
     if extra:
         headers.update(extra)
     return headers
+
+
+def _check_sb_resp(resp: requests.Response, action: str) -> None:
+    """將 Supabase HTTP 錯誤轉為清楚的中文提示（不含機密金鑰），避免 Streamlit Cloud 遮蔽錯誤內容。"""
+    if resp.ok:
+        return
+    detail = ""
+    try:
+        err_json = resp.json()
+        parts = [str(err_json.get(k) or "").strip() for k in ("code", "message", "hint")]
+        detail = " | ".join(p for p in parts if p)
+    except Exception:
+        detail = resp.text[:200]
+    if resp.status_code in (401, 403):
+        raise RuntimeError(
+            f"{action}被 Supabase 拒絕 (HTTP {resp.status_code})：{detail}。"
+            "請確認已在 Supabase SQL Editor 執行 supabase_schema.sql 最下方的關閉 RLS 與 GRANT 權限指令。"
+        )
+    raise RuntimeError(f"{action}失敗 (HTTP {resp.status_code})：{detail}")
 
 
 def _sb_request(
@@ -87,7 +162,7 @@ def _sb_request(
 ) -> requests.Response:
     url, _ = _get_supabase_creds()
     endpoint = f"{url}/rest/v1/{table}"
-    return requests.request(
+    return _HTTP_SESSION.request(
         method=method,
         url=endpoint,
         headers=_sb_headers(extra_headers),
@@ -279,27 +354,31 @@ def make_sync_key(category: str, data: Dict[str, Any]) -> str:
 # ============================================================================
 
 def get_setting(key: str, default: Dict[str, Any]) -> Dict[str, Any]:
+    ck = f"setting:{key}"
+    cached = _cache_get(ck)
+    if cached is not None:
+        return cached
+
+    result = dict(default)
     if is_cloud_enabled():
         try:
             resp = _sb_request("GET", "settings", params={"select": "value_json", "key": f"eq.{key}"})
             if resp.status_code == 200 and resp.json():
-                merged = dict(default)
-                merged.update(json.loads(resp.json()[0]["value_json"]))
-                return merged
+                result.update(json.loads(resp.json()[0]["value_json"]))
         except Exception:
             pass
-        return dict(default)
+        _cache_set(ck, result)
+        return dict(result)
 
     with get_conn() as conn:
         row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
-        if not row:
-            return dict(default)
-        try:
-            merged = dict(default)
-            merged.update(json.loads(row["value_json"]))
-            return merged
-        except Exception:
-            return dict(default)
+        if row:
+            try:
+                result.update(json.loads(row["value_json"]))
+            except Exception:
+                pass
+    _cache_set(ck, result)
+    return dict(result)
 
 
 def save_setting(key: str, value: Dict[str, Any]) -> None:
@@ -312,12 +391,14 @@ def save_setting(key: str, value: Dict[str, Any]) -> None:
             json_body={"key": key, "value_json": val_str},
             extra_headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
         )
-        resp.raise_for_status()
+        _check_sb_resp(resp, "儲存系統設定")
+        _cache_set(f"setting:{key}", dict(value))
         return
 
     with get_conn() as conn:
         conn.execute("INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)", (key, val_str))
         conn.commit()
+    _cache_set(f"setting:{key}", dict(value))
 
 
 # ============================================================================
@@ -325,6 +406,11 @@ def save_setting(key: str, value: Dict[str, Any]) -> None:
 # ============================================================================
 
 def fetch_body_metrics() -> List[Dict[str, Any]]:
+    cached = _cache_get("body_metrics")
+    if cached is not None:
+        return cached
+
+    rows_data: List[Dict[str, Any]] = []
     if is_cloud_enabled():
         try:
             resp = _sb_request(
@@ -333,34 +419,44 @@ def fetch_body_metrics() -> List[Dict[str, Any]]:
                 params={"select": "*", "order": "date.desc,created_at.desc,id.desc"},
             )
             if resp.status_code == 200:
-                return resp.json()
+                rows_data = resp.json()
         except Exception:
             pass
-        return []
+    else:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT * FROM body_metrics ORDER BY date DESC, created_at DESC, id DESC").fetchall()
+            rows_data = [dict(r) for r in rows]
 
-    with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM body_metrics ORDER BY date DESC, created_at DESC, id DESC").fetchall()
-        return [dict(r) for r in rows]
+    _cache_set("body_metrics", rows_data)
+    return [dict(r) for r in rows_data]
 
 
 def add_body_metric(data: Dict[str, Any]) -> bool:
     """回傳 True 代表新增成功，False 代表 sync_key 重複已自動跳過。"""
-    payload = {
-        "date": data["date"],
-        "weight": data.get("weight"),
-        "body_fat": data.get("body_fat"),
-        "waist": data.get("waist"),
-        "morning_hr": data.get("morning_hr"),
-        "note": data.get("note", ""),
-        "sync_key": data.get("sync_key"),
+    def _to_float(v: Any) -> Optional[float]:
+        return float(v) if v is not None and v != "" else None
+
+    def _to_int(v: Any) -> Optional[int]:
+        return int(round(float(v))) if v is not None and v != "" else None
+
+    payload: Dict[str, Any] = {
+        "date": str(data["date"]),
+        "weight": _to_float(data.get("weight")),
+        "body_fat": _to_float(data.get("body_fat")),
+        "waist": _to_float(data.get("waist")),
+        "morning_hr": _to_int(data.get("morning_hr")),
+        "note": str(data.get("note") or ""),
         "created_at": int(time.time()),
     }
+    if data.get("sync_key"):
+        payload["sync_key"] = str(data["sync_key"])
 
     if is_cloud_enabled():
         resp = _sb_request("POST", "body_metrics", json_body=payload, extra_headers={"Prefer": "return=minimal"})
         if resp.status_code == 409:
             return False
-        resp.raise_for_status()
+        _check_sb_resp(resp, "寫入身體與心率紀錄")
+        clear_cache("body_metrics")
         return True
 
     with get_conn() as conn:
@@ -377,11 +473,12 @@ def add_body_metric(data: Dict[str, Any]) -> bool:
                     payload["waist"],
                     payload["morning_hr"],
                     payload["note"],
-                    payload["sync_key"],
+                    payload.get("sync_key"),
                     payload["created_at"],
                 ),
             )
             conn.commit()
+            clear_cache("body_metrics")
             return True
         except sqlite3.IntegrityError:
             return False
@@ -389,11 +486,13 @@ def add_body_metric(data: Dict[str, Any]) -> bool:
 
 def delete_body_metric(record_id: int) -> None:
     if is_cloud_enabled():
-        _sb_request("DELETE", "body_metrics", params={"id": f"eq.{record_id}"}).raise_for_status()
-        return
-    with get_conn() as conn:
-        conn.execute("DELETE FROM body_metrics WHERE id = ?", (record_id,))
-        conn.commit()
+        resp = _sb_request("DELETE", "body_metrics", params={"id": f"eq.{record_id}"})
+        _check_sb_resp(resp, "刪除身體與心率紀錄")
+    else:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM body_metrics WHERE id = ?", (record_id,))
+            conn.commit()
+    clear_cache("body_metrics")
 
 
 # ============================================================================
@@ -401,6 +500,11 @@ def delete_body_metric(record_id: int) -> None:
 # ============================================================================
 
 def fetch_sleep_logs() -> List[Dict[str, Any]]:
+    cached = _cache_get("sleep_logs")
+    if cached is not None:
+        return cached
+
+    rows_data: List[Dict[str, Any]] = []
     if is_cloud_enabled():
         try:
             resp = _sb_request(
@@ -409,14 +513,16 @@ def fetch_sleep_logs() -> List[Dict[str, Any]]:
                 params={"select": "*", "order": "date.desc,created_at.desc,id.desc"},
             )
             if resp.status_code == 200:
-                return resp.json()
+                rows_data = resp.json()
         except Exception:
             pass
-        return []
+    else:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT * FROM sleep_logs ORDER BY date DESC, created_at DESC, id DESC").fetchall()
+            rows_data = [dict(r) for r in rows]
 
-    with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM sleep_logs ORDER BY date DESC, created_at DESC, id DESC").fetchall()
-        return [dict(r) for r in rows]
+    _cache_set("sleep_logs", rows_data)
+    return [dict(r) for r in rows_data]
 
 
 def add_sleep_log(data: Dict[str, Any]) -> bool:
@@ -452,7 +558,8 @@ def add_sleep_log(data: Dict[str, Any]) -> bool:
         resp = _sb_request("POST", "sleep_logs", json_body=payload, extra_headers={"Prefer": "return=minimal"})
         if resp.status_code == 409:
             return False
-        resp.raise_for_status()
+        _check_sb_resp(resp, "寫入睡眠紀錄")
+        clear_cache("sleep_logs")
         return True
 
     with get_conn() as conn:
@@ -464,6 +571,7 @@ def add_sleep_log(data: Dict[str, Any]) -> bool:
                 tuple(payload[k] for k in cols),
             )
             conn.commit()
+            clear_cache("sleep_logs")
             return True
         except sqlite3.IntegrityError:
             return False
@@ -471,11 +579,13 @@ def add_sleep_log(data: Dict[str, Any]) -> bool:
 
 def delete_sleep_log(record_id: int) -> None:
     if is_cloud_enabled():
-        _sb_request("DELETE", "sleep_logs", params={"id": f"eq.{record_id}"}).raise_for_status()
-        return
-    with get_conn() as conn:
-        conn.execute("DELETE FROM sleep_logs WHERE id = ?", (record_id,))
-        conn.commit()
+        resp = _sb_request("DELETE", "sleep_logs", params={"id": f"eq.{record_id}"})
+        _check_sb_resp(resp, "刪除睡眠紀錄")
+    else:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM sleep_logs WHERE id = ?", (record_id,))
+            conn.commit()
+    clear_cache("sleep_logs")
 
 
 # ============================================================================
@@ -483,6 +593,11 @@ def delete_sleep_log(record_id: int) -> None:
 # ============================================================================
 
 def fetch_workouts() -> List[Dict[str, Any]]:
+    cached = _cache_get("workouts")
+    if cached is not None:
+        return cached
+
+    rows_data: List[Dict[str, Any]] = []
     if is_cloud_enabled():
         try:
             resp = _sb_request(
@@ -491,14 +606,16 @@ def fetch_workouts() -> List[Dict[str, Any]]:
                 params={"select": "*", "order": "date.desc,created_at.desc,id.desc"},
             )
             if resp.status_code == 200:
-                return resp.json()
+                rows_data = resp.json()
         except Exception:
             pass
-        return []
+    else:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT * FROM workouts ORDER BY date DESC, created_at DESC, id DESC").fetchall()
+            rows_data = [dict(r) for r in rows]
 
-    with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM workouts ORDER BY date DESC, created_at DESC, id DESC").fetchall()
-        return [dict(r) for r in rows]
+    _cache_set("workouts", rows_data)
+    return [dict(r) for r in rows_data]
 
 
 def add_workout(data: Dict[str, Any]) -> bool:
@@ -520,7 +637,8 @@ def add_workout(data: Dict[str, Any]) -> bool:
         resp = _sb_request("POST", "workouts", json_body=payload, extra_headers={"Prefer": "return=minimal"})
         if resp.status_code == 409:
             return False
-        resp.raise_for_status()
+        _check_sb_resp(resp, "寫入運動紀錄")
+        clear_cache("workouts")
         return True
 
     with get_conn() as conn:
@@ -532,6 +650,7 @@ def add_workout(data: Dict[str, Any]) -> bool:
                 tuple(payload[k] for k in cols),
             )
             conn.commit()
+            clear_cache("workouts")
             return True
         except sqlite3.IntegrityError:
             return False
@@ -539,11 +658,13 @@ def add_workout(data: Dict[str, Any]) -> bool:
 
 def delete_workout(record_id: int) -> None:
     if is_cloud_enabled():
-        _sb_request("DELETE", "workouts", params={"id": f"eq.{record_id}"}).raise_for_status()
-        return
-    with get_conn() as conn:
-        conn.execute("DELETE FROM workouts WHERE id = ?", (record_id,))
-        conn.commit()
+        resp = _sb_request("DELETE", "workouts", params={"id": f"eq.{record_id}"})
+        _check_sb_resp(resp, "刪除運動紀錄")
+    else:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM workouts WHERE id = ?", (record_id,))
+            conn.commit()
+    clear_cache("workouts")
 
 
 # ============================================================================
@@ -563,6 +684,12 @@ def _hydrate_meals(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def fetch_meals(date_str: Optional[str] = None) -> List[Dict[str, Any]]:
+    ck = f"meals:{date_str or 'all'}"
+    cached = _cache_get(ck)
+    if cached is not None:
+        return cached
+
+    rows_data: List[Dict[str, Any]] = []
     if is_cloud_enabled():
         try:
             params: Dict[str, Any] = {"select": "*"}
@@ -573,20 +700,22 @@ def fetch_meals(date_str: Optional[str] = None) -> List[Dict[str, Any]]:
                 params["order"] = "date.desc,meal_time.desc,id.desc"
             resp = _sb_request("GET", "meals", params=params)
             if resp.status_code == 200:
-                return _hydrate_meals(resp.json())
+                rows_data = _hydrate_meals(resp.json())
         except Exception:
             pass
-        return []
+    else:
+        with get_conn() as conn:
+            if date_str:
+                rows = conn.execute(
+                    "SELECT * FROM meals WHERE date = ? ORDER BY meal_time ASC, id DESC",
+                    (date_str,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM meals ORDER BY date DESC, meal_time DESC, id DESC").fetchall()
+            rows_data = _hydrate_meals([dict(r) for r in rows])
 
-    with get_conn() as conn:
-        if date_str:
-            rows = conn.execute(
-                "SELECT * FROM meals WHERE date = ? ORDER BY meal_time ASC, id DESC",
-                (date_str,),
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM meals ORDER BY date DESC, meal_time DESC, id DESC").fetchall()
-        return _hydrate_meals([dict(r) for r in rows])
+    _cache_set(ck, rows_data)
+    return [dict(r) for r in rows_data]
 
 
 def add_meal(
@@ -610,7 +739,10 @@ def add_meal(
     }
 
     if is_cloud_enabled():
-        _sb_request("POST", "meals", json_body=payload, extra_headers={"Prefer": "return=minimal"}).raise_for_status()
+        resp = _sb_request("POST", "meals", json_body=payload, extra_headers={"Prefer": "return=minimal"})
+        _check_sb_resp(resp, "寫入飲食紀錄")
+        clear_cache("meals:")
+        clear_cache("insight:")
         return
 
     with get_conn() as conn:
@@ -618,6 +750,8 @@ def add_meal(
         placeholders = ", ".join(["?"] * len(cols))
         conn.execute(f"INSERT INTO meals ({', '.join(cols)}) VALUES ({placeholders})", tuple(payload[k] for k in cols))
         conn.commit()
+    clear_cache("meals:")
+    clear_cache("insight:")
 
 
 def update_meal(
@@ -639,13 +773,16 @@ def update_meal(
     }
 
     if is_cloud_enabled():
-        _sb_request(
+        resp = _sb_request(
             "PATCH",
             "meals",
             params={"id": f"eq.{meal_id}"},
             json_body=payload,
             extra_headers={"Prefer": "return=minimal"},
-        ).raise_for_status()
+        )
+        _check_sb_resp(resp, "更新飲食紀錄")
+        clear_cache("meals:")
+        clear_cache("insight:")
         return
 
     with get_conn() as conn:
@@ -668,41 +805,54 @@ def update_meal(
             ),
         )
         conn.commit()
+    clear_cache("meals:")
+    clear_cache("insight:")
 
 
 def delete_meal(meal_id: int) -> None:
     if is_cloud_enabled():
-        _sb_request("DELETE", "meals", params={"id": f"eq.{meal_id}"}).raise_for_status()
-        return
-    with get_conn() as conn:
-        conn.execute("DELETE FROM meals WHERE id = ?", (meal_id,))
-        conn.commit()
+        resp = _sb_request("DELETE", "meals", params={"id": f"eq.{meal_id}"})
+        _check_sb_resp(resp, "刪除飲食紀錄")
+    else:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM meals WHERE id = ?", (meal_id,))
+            conn.commit()
+    clear_cache("meals:")
+    clear_cache("insight:")
 
 
 def get_cached_insight(date_str: str) -> Optional[Dict[str, Any]]:
+    ck = f"insight:{date_str}"
+    cached = _cache_get(ck)
+    if cached is not None:
+        return cached
+
+    res = None
     if is_cloud_enabled():
         try:
             resp = _sb_request("GET", "daily_insights", params={"select": "*", "date": f"eq.{date_str}"})
             if resp.status_code == 200 and resp.json():
                 row = resp.json()[0]
-                return {
+                res = {
                     "meal_count": row["meal_count"],
                     "total_cal": row["total_cal"],
                     "data": json.loads(row["insight_json"]),
                 }
         except Exception:
             pass
-        return None
+    else:
+        with get_conn() as conn:
+            row = conn.execute("SELECT * FROM daily_insights WHERE date = ?", (date_str,)).fetchone()
+            if row:
+                res = {
+                    "meal_count": row["meal_count"],
+                    "total_cal": row["total_cal"],
+                    "data": json.loads(row["insight_json"]),
+                }
 
-    with get_conn() as conn:
-        row = conn.execute("SELECT * FROM daily_insights WHERE date = ?", (date_str,)).fetchone()
-        if not row:
-            return None
-        return {
-            "meal_count": row["meal_count"],
-            "total_cal": row["total_cal"],
-            "data": json.loads(row["insight_json"]),
-        }
+    if res is not None:
+        _cache_set(ck, res)
+    return res
 
 
 def save_cached_insight(date_str: str, meal_count: int, total_cal: int, data: Dict[str, Any]) -> None:
@@ -714,13 +864,15 @@ def save_cached_insight(date_str: str, meal_count: int, total_cal: int, data: Di
         "updated_at": int(time.time()),
     }
     if is_cloud_enabled():
-        _sb_request(
+        resp = _sb_request(
             "POST",
             "daily_insights",
             params={"on_conflict": "date"},
             json_body=payload,
             extra_headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
-        ).raise_for_status()
+        )
+        _check_sb_resp(resp, "儲存 AI 每日洞察快取")
+        clear_cache("insight:")
         return
 
     with get_conn() as conn:
@@ -738,6 +890,7 @@ def save_cached_insight(date_str: str, meal_count: int, total_cal: int, data: Di
             ),
         )
         conn.commit()
+    clear_cache("insight:")
 
 
 # ============================================================================
@@ -805,14 +958,18 @@ def export_all_data_json() -> str:
 def clear_all_data() -> None:
     if is_cloud_enabled():
         for tbl in ("body_metrics", "sleep_logs", "workouts", "meals"):
-            _sb_request("DELETE", tbl, params={"id": "gt.0"}).raise_for_status()
-        _sb_request("DELETE", "daily_insights", params={"date": "not.is.null"}).raise_for_status()
+            resp = _sb_request("DELETE", tbl, params={"id": "gt.0"})
+            _check_sb_resp(resp, f"清空 {tbl}")
+        resp = _sb_request("DELETE", "daily_insights", params={"date": "not.is.null"})
+        _check_sb_resp(resp, "清空 daily_insights")
+        clear_cache()
         return
 
     with get_conn() as conn:
         for tbl in ("body_metrics", "sleep_logs", "workouts", "meals", "daily_insights"):
             conn.execute(f"DELETE FROM {tbl}")
         conn.commit()
+    clear_cache()
 
 
 def load_sample_data() -> Dict[str, int]:
