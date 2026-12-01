@@ -3,13 +3,7 @@ views_activity_diet.py
 獨立封裝兩個高互動模組（皆按需點選按鈕才執行）：
 1. render_workouts_module()：籃球/羽球/匹克球/跑步紀錄 + 小米手錶 GPX/TCX/CSV 與 JSON 增量去重同步（已移除 .fit 需求）
 2. render_diet_fasting_module()：
-   - 直接相機拍照記錄（按鈕開啟相機）與相簿上傳
-   - AI 搜尋食物營養成分 + 手動微調克數與三大營養素
-   - 編輯既有餐點（手動微調 / AI 搜尋加點 / AI 自然語言微調）
-   - AI 每日洞察分析（五維雷達、9大健康專題、三餐分配、六大類多樣性、24小時進食間隔、風險評估、17礦物質、13維生素）
-   - 間歇性禁食計時與和弦鬧鐘（前端輕量倒數，不消耗後端運算）
-"""
-
+import inspect
 import json
 import time
 from datetime import datetime, timedelta
@@ -23,6 +17,12 @@ import streamlit.components.v1 as components
 import ai_service
 import analytics
 import database
+
+_HAS_CONTAINER_KEY = "key" in inspect.signature(st.container).parameters
+
+
+def _hrow(key: str):
+    return st.container(key=key) if _HAS_CONTAINER_KEY else st.container()
 
 
 # ============================================================================
@@ -49,17 +49,17 @@ def render_workouts_module() -> None:
         k1.metric("今日運動消耗", f"{today_cal} kcal")
         k2.metric("近 7 日消耗", f"{week_cal} kcal")
         k3.metric("近 7 日次數", f"{week_cnt} 次")
-
-        b1, b2, b3 = st.columns(3)
-        if b1.button("📋 運動紀錄", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "list" else "secondary", key="w_sub_list"):
-            st.session_state["workout_sub_view"] = "list"
-            st.rerun()
-        if b2.button("➕ 寫運動紀錄", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "add" else "secondary", key="w_sub_add"):
-            st.session_state["workout_sub_view"] = "add"
-            st.rerun()
-        if b3.button("⌚ 小米手錶同步", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "sync" else "secondary", key="w_sub_sync"):
-            st.session_state["workout_sub_view"] = "sync"
-            st.rerun()
+        with _hrow("fp_row_wk_sub"):
+            b1, b2, b3 = st.columns(3)
+            if b1.button("📋 紀錄", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "list" else "secondary", key="w_sub_list"):
+                st.session_state["workout_sub_view"] = "list"
+                st.rerun()
+            if b2.button("➕ 寫運動", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "add" else "secondary", key="w_sub_add"):
+                st.session_state["workout_sub_view"] = "add"
+                st.rerun()
+            if b3.button("⌚ 手錶同步", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "sync" else "secondary", key="w_sub_sync"):
+                st.session_state["workout_sub_view"] = "sync"
+                st.rerun()
 
     sub = st.session_state["workout_sub_view"]
 
@@ -617,17 +617,17 @@ def render_diet_fasting_module(api_key: str = "") -> None:
 
         if "diet_sub_view" not in st.session_state:
             st.session_state["diet_sub_view"] = "log"
-
-        b1, b2, b3 = st.columns(3)
-        if b1.button("📝 飲食記錄", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "log" else "secondary", key="d_sub_log"):
-            st.session_state["diet_sub_view"] = "log"
-            st.rerun()
-        if b2.button("✨ AI 每日洞察", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "insight" else "secondary", key="d_sub_ins"):
-            st.session_state["diet_sub_view"] = "insight"
-            st.rerun()
-        if b3.button("⏱️ 禁食鬧鐘", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "fasting" else "secondary", key="d_sub_fast"):
-            st.session_state["diet_sub_view"] = "fasting"
-            st.rerun()
+        with _hrow("fp_row_diet_sub"):
+            b1, b2, b3 = st.columns(3)
+            if b1.button("📝 記飲食", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "log" else "secondary", key="d_sub_log"):
+                st.session_state["diet_sub_view"] = "log"
+                st.rerun()
+            if b2.button("✨ 日洞察", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "insight" else "secondary", key="d_sub_ins"):
+                st.session_state["diet_sub_view"] = "insight"
+                st.rerun()
+            if b3.button("⏱️ 禁食鐘", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "fasting" else "secondary", key="d_sub_fast"):
+                st.session_state["diet_sub_view"] = "fasting"
+                st.rerun()
 
     if st.session_state["diet_sub_view"] == "insight":
         _render_daily_insight_view(date_str, day_meals, goals, api_key)
