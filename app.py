@@ -1,18 +1,15 @@
 """
 app.py
-FitPulse 減脂監控中心主程式（Streamlit + SQLite 多檔案模組化架構）
-設計原則：
-- 頂部 5 大功能按鈕按需執行：只有點選該功能按鈕時，才會載入並運算該模組。
-- 所有 AI 辨識/搜尋/洞察皆須手動點擊按鈕觸發，不背景空轉浪費運算資源。
-執行方式：
-  pip install -r requirements.txt
-  streamlit run app.py
+FitPulse 減脂監控中心（極速快取＋溫潤極簡卡片＋底部導覽切換版）
+設計特點：
+1. 視覺風格：暖米白底色 (#F5F2EB) ＋ 潔白圓角卡片 ＋ 大地棕藥丸按鈕 (#7C6545) ＋ 底部固定導覽列。
+2. 極速切換：搭配 database.py 60 秒快取與連線池，並移除原本每次點擊都重跑的側邊欄備份查詢。
+3. 按需執行：首頁「今天」不畫重型圖表，透過卡片內的「寫紀錄 / 看」按鈕精準直達目標功能。
 """
 
+import inspect
 from datetime import datetime, timedelta
 
-import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
 import analytics
@@ -21,226 +18,557 @@ import views_activity_diet
 import views_health
 
 st.set_page_config(
-    page_title="FitPulse 減脂監控中心",
+    page_title="FitPulse 減脂監控",
     page_icon="⚡",
-    layout="wide",
+    layout="centered",
     initial_sidebar_state="collapsed",
 )
 
-# 初始化資料庫
+# 初始化（雲端模式下會自動跳過 SQLite 建表）
 database.init_db()
 
+# 檢查 Streamlit 版本是否支援 st.container(key=...) 以固定底部導覽列
+_HAS_CONTAINER_KEY = "key" in inspect.signature(st.container).parameters
 
-def render_dashboard_module() -> None:
-    """總覽儀表板：整合體態、心率/睡眠標準差警戒與今日熱量進度。"""
+
+# ============================================================================
+# 1. 全域極簡暖米白卡片＋藥丸按鈕＋固定底部導覽列樣式
+# ============================================================================
+
+st.markdown(
+    """
+    <style>
+    /* 隱藏預設側邊欄與雜訊，打造乾淨手機/桌機 Web App 體驗 */
+    [data-testid="stSidebar"], [data-testid="collapsedControl"] {
+        display: none !important;
+    }
+    header[data-testid="stHeader"] {
+        background: transparent !important;
+    }
+
+    /* 主畫面暖米白底色與置中容器 */
+    .stApp {
+        background-color: #F5F2EB !important;
+        color: #1F2937 !important;
+    }
+    .block-container {
+        max-width: 820px !important;
+        padding-top: 1.5rem !important;
+        padding-bottom: 6.5rem !important;
+        padding-left: 1.1rem !important;
+        padding-right: 1.1rem !important;
+    }
+
+    /* 標題與內文字體色彩 */
+    h1, h2, h3, h4, p, span, label, div {
+        color: #1F2937;
+    }
+    [data-testid="stCaptionContainer"] p {
+        color: #6B7280 !important;
+    }
+
+    /* 潔白圓角卡片容器 */
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background-color: #FFFFFF !important;
+        border: 1px solid #E5E0D5 !important;
+        border-radius: 16px !important;
+        padding: 16px 18px !important;
+        box-shadow: 0 2px 10px rgba(45, 38, 28, 0.03) !important;
+        margin-bottom: 12px !important;
+    }
+
+    /* 藥丸按鈕樣式（對應附圖大地棕實心 / 米白描邊） */
+    .stButton > button, .stFormSubmitButton > button, .stDownloadButton > button {
+        border-radius: 999px !important;
+        font-weight: 600 !important;
+        font-size: 0.86rem !important;
+        padding: 0.42rem 1.05rem !important;
+        transition: all 0.15s ease !important;
+    }
+    .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {
+        background-color: #7C6545 !important;
+        border: 1px solid #7C6545 !important;
+        color: #FFFFFF !important;
+    }
+    .stButton > button[kind="primary"] p, .stFormSubmitButton > button[kind="primary"] p {
+        color: #FFFFFF !important;
+    }
+    .stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {
+        background-color: #655136 !important;
+        border-color: #655136 !important;
+    }
+    .stButton > button[kind="secondary"], .stDownloadButton > button {
+        background-color: #FFFFFF !important;
+        border: 1px solid #C8BFA8 !important;
+        color: #5C4B33 !important;
+    }
+    .stButton > button[kind="secondary"] p, .stDownloadButton > button p {
+        color: #5C4B33 !important;
+    }
+    .stButton > button[kind="secondary"]:hover {
+        background-color: #F8F5EE !important;
+        border-color: #7C6545 !important;
+    }
+
+    /* Metric 指標樣式微調 */
+    [data-testid="stMetricValue"] {
+        font-size: 1.45rem !important;
+        font-weight: 700 !important;
+        color: #1F2937 !important;
+    }
+    [data-testid="stMetricLabel"] p {
+        font-size: 0.78rem !important;
+        color: #6B7280 !important;
+    }
+
+    /* 底部固定導覽列（對應附圖底部「今天 / 行事曆 / 客戶」列） */
+    .st-key-fp_bottom_nav {
+        position: fixed !important;
+        bottom: 0 !important;
+        left: 0 !important;
+        right: 0 !important;
+        z-index: 999 !important;
+        background: rgba(255, 255, 255, 0.96) !important;
+        backdrop-filter: blur(12px) !important;
+        border-top: 1px solid #E5E0D5 !important;
+        padding: 8px 12px 10px 12px !important;
+        box-shadow: 0 -4px 18px rgba(45, 38, 28, 0.06) !important;
+    }
+    .st-key-fp_bottom_nav > div {
+        max-width: 820px !important;
+        margin: 0 auto !important;
+    }
+    .st-key-fp_bottom_nav [data-testid="stHorizontalBlock"] {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        gap: 6px !important;
+    }
+    .st-key-fp_bottom_nav [data-testid="column"] {
+        min-width: 0 !important;
+        flex: 1 1 0 !important;
+    }
+    .st-key-fp_bottom_nav .stButton > button {
+        border-radius: 12px !important;
+        padding: 0.42rem 0.25rem !important;
+        font-size: 0.78rem !important;
+        border: none !important;
+        background-color: transparent !important;
+        color: #6B7280 !important;
+        white-space: nowrap !important;
+    }
+    .st-key-fp_bottom_nav .stButton > button p {
+        color: #6B7280 !important;
+        font-size: 0.78rem !important;
+    }
+    .st-key-fp_bottom_nav .stButton > button[kind="primary"] {
+        background-color: #F3EEE4 !important;
+        color: #7C6545 !important;
+    }
+    .st-key-fp_bottom_nav .stButton > button[kind="primary"] p {
+        color: #7C6545 !important;
+        font-weight: 700 !important;
+    }
+
+    /* 頁首品牌列 */
+    .fp-topbar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding-bottom: 10px;
+        margin-bottom: 8px;
+        border-bottom: 1px solid #E5E0D5;
+    }
+    .fp-brand-title {
+        font-size: 1.05rem;
+        font-weight: 800;
+        color: #5C4B33;
+        letter-spacing: 0.5px;
+    }
+    .fp-brand-sub {
+        font-size: 0.72rem;
+        color: #8C7A60;
+    }
+    .fp-greeting-sub {
+        font-size: 0.82rem;
+        color: #6B7280;
+        margin-bottom: 2px;
+    }
+    .fp-greeting-main {
+        font-size: 1.7rem;
+        font-weight: 800;
+        color: #1F2937;
+        margin-bottom: 14px;
+        letter-spacing: 0.5px;
+    }
+    .fp-badge-ok {
+        display: inline-block;
+        padding: 2px 10px;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        background: #ECFDF5;
+        color: #047857;
+        border: 1px solid #A7F3D0;
+    }
+    .fp-badge-warn {
+        display: inline-block;
+        padding: 2px 10px;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        background: #FFFBEB;
+        color: #B45309;
+        border: 1px solid #FDE68A;
+    }
+    .fp-badge-err {
+        display: inline-block;
+        padding: 2px 10px;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        background: #FFF1F2;
+        color: #BE123C;
+        border: 1px solid #FECDD3;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ============================================================================
+# 2. 快速跳轉輔助函式
+# ============================================================================
+
+def _nav_to(module_id: str, **sub_states) -> None:
+    st.session_state["active_module"] = module_id
+    for k, v in sub_states.items():
+        st.session_state[k] = v
+    st.rerun()
+
+
+def _get_greeting() -> str:
+    hr = datetime.now().hour
+    if hr < 11:
+        return "早安"
+    if hr < 18:
+        return "午安"
+    return "晚安"
+
+
+# ============================================================================
+# 3. 畫面 A：「☀️ 今天」極速輕量首頁（對應附圖卡片與藥丸按鈕）
+# ============================================================================
+
+def render_today_home() -> None:
     goals = database.get_setting("goals", database.DEFAULT_GOALS)
+    fasting = database.get_setting("fasting", database.DEFAULT_FASTING)
     body = database.fetch_body_metrics()
     sleeps = database.fetch_sleep_logs()
     workouts = database.fetch_workouts()
     today_str = datetime.now().strftime("%Y-%m-%d")
     today_meals = database.fetch_meals(today_str)
 
-    latest_w = next((r["weight"] for r in body if r["weight"]), None)
-    latest_bf = next((r["body_fat"] for r in body if r["body_fat"]), None)
-    latest_hr_rec = next((r for r in body if r["morning_hr"]), None)
-    latest_sleep = sleeps[0] if sleeps else None
+    # 問候語標題（對應附圖「晚安 / 今天也辛苦了」）
+    st.markdown(
+        f"""
+        <div class="fp-greeting-sub">{_get_greeting()} · {today_str}</div>
+        <div class="fp-greeting-main">今天也辛苦了，穩穩減脂中</div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    today_wk_cal = sum(int(w["calories"] or 0) for w in workouts if w["date"] == today_str)
+    # 計算今日統計與標準差狀態
+    today_wk = [w for w in workouts if w["date"] == today_str]
+    today_wk_cal = sum(int(w["calories"] or 0) for w in today_wk)
     today_in_cal = sum(int(m["calories"] or 0) for m in today_meals)
     today_p = round(sum(float(m["protein_g"] or 0) for m in today_meals), 1)
     budget = goals["daily_calories"] + today_wk_cal
     remaining = budget - today_in_cal
 
-    # 計算心率與睡眠標準差警示
+    latest_w = next((r["weight"] for r in body if r["weight"]), None)
+    latest_bf = next((r["body_fat"] for r in body if r["body_fat"]), None)
+    latest_hr_rec = next((r for r in body if r["morning_hr"]), None)
+    latest_sleep = sleeps[0] if sleeps else None
+
     hr_stats = analytics.calc_stats([r["morning_hr"] for r in body if r["morning_hr"]], 1)
     slp_dur_stats = analytics.calc_stats([analytics.get_sleep_total_hours(s) for s in sleeps], 2)
     slp_score_stats = analytics.calc_stats([s["score"] for s in sleeps if s["score"]], 1)
     slp_hr_stats = analytics.calc_stats([s["avg_hr"] for s in sleeps if s["avg_hr"]], 1)
 
-    alerts = []
-    if latest_hr_rec:
-        ev = analytics.evaluate_sd_status(latest_hr_rec["morning_hr"], hr_stats, " bpm")
-        if ev["severity"] >= 1:
-            alerts.append(("晨間靜息心率", f"{latest_hr_rec['morning_hr']} bpm", ev))
+    hr_ev = analytics.evaluate_sd_status(latest_hr_rec["morning_hr"], hr_stats, " bpm") if latest_hr_rec else None
+    slp_worst_ev = None
     if latest_sleep:
-        for title, val, st_obj, unit in [
-            ("睡眠總時長", analytics.get_sleep_total_hours(latest_sleep), slp_dur_stats, " 小時"),
-            ("睡眠品質分數", latest_sleep["score"], slp_score_stats, " 分"),
-            ("睡眠平均心率", latest_sleep["avg_hr"], slp_hr_stats, " bpm"),
-        ]:
-            ev = analytics.evaluate_sd_status(val, st_obj, unit)
-            if ev["severity"] >= 1:
-                alerts.append((title, f"{val}{unit}", ev))
+        evs = [
+            analytics.evaluate_sd_status(analytics.get_sleep_total_hours(latest_sleep), slp_dur_stats, " 小時"),
+            analytics.evaluate_sd_status(latest_sleep["score"], slp_score_stats, " 分"),
+            analytics.evaluate_sd_status(latest_sleep["avg_hr"], slp_hr_stats, " bpm"),
+        ]
+        slp_worst_ev = max(evs, key=lambda x: x["severity"])
 
-    st.subheader(f"📊 減脂與恢復總覽 ({today_str})")
+    # --- 卡片 1：今天的飲食與熱量赤字 ---
+    with st.container(border=True):
+        h_l, h_r = st.columns([6, 4])
+        h_l.markdown(f"**今天的熱量與營養 ({len(today_meals)} 餐)**")
+        if h_r.button("看每日洞察 →", key="home_go_insight", use_container_width=True):
+            _nav_to("diet", diet_sub_view="insight")
 
-    # 優先顯示超過 1σ / 2σ 的即時警示橫幅
-    if alerts:
-        for title, val_txt, ev in sorted(alerts, key=lambda x: -x[2]["severity"]):
-            msg = f"**{title}：{val_txt}** — {ev['label']}（{ev['detail']}）"
-            if ev["severity"] >= 2:
-                st.error(f"🚨 {msg}")
-            else:
-                st.warning(f"⚠️ {msg}")
+        c1, c2, c3 = st.columns([4, 3, 3])
+        c1.markdown(
+            f"**剩餘 {remaining} kcal**  \n"
+            f"<span style='font-size:0.8rem;color:#6B7280;'>已吃 {today_in_cal} / 可用 {budget} · 蛋白 {today_p}/{goals['protein_target']}g</span>",
+            unsafe_allow_html=True,
+        )
+        if c2.button("📸 記飲食", key="home_btn_diet_cam", type="primary", use_container_width=True):
+            _nav_to("diet", diet_sub_view="log", diet_mode_jump=0)
+        if c3.button("🔍 搜食物", key="home_btn_diet_search", use_container_width=True):
+            _nav_to("diet", diet_sub_view="log", diet_mode_jump=1)
 
-    # 5 大重點 KPI
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("最新體重", f"{latest_w} kg" if latest_w else "--", f"目標 {goals['target_weight']} kg")
-    k2.metric("最新體脂", f"{latest_bf}%" if latest_bf else "--", f"目標 {goals['target_body_fat']}%")
-    k3.metric("晨間心率", f"{latest_hr_rec['morning_hr']} bpm" if latest_hr_rec else "--", analytics.get_morning_hr_zone(latest_hr_rec["morning_hr"]) if latest_hr_rec else "")
-    k4.metric("昨晚睡眠", f"{latest_sleep['total_hours']}h {latest_sleep['total_minutes']}m" if latest_sleep else "--", f"分數 {latest_sleep['score']}" if latest_sleep else "")
-    k5.metric("今日剩餘熱量", f"{remaining} kcal", f"已吃 {today_in_cal} / 可用 {budget}")
+        st.progress(min(100, round(today_in_cal / max(1, budget) * 100)))
 
-    # 今日蛋白質與熱量進度條
-    st.progress(min(100, round(today_in_cal / max(1, budget) * 100)), text=f"今日熱量攝取：{today_in_cal} / {budget} kcal（含運動消耗 {today_wk_cal} kcal）")
-    st.progress(min(100, round(today_p / max(1, goals["protein_target"]) * 100)), text=f"今日蛋白質：{today_p} / {goals['protein_target']} g")
+    # --- 卡片 2：身體、心率與睡眠恢復（含標準差即時標籤） ---
+    with st.container(border=True):
+        st.markdown("**身體與恢復監控（±1σ 注意 · ±2σ 及時調整）**")
 
-    # 近 7 日運動消耗簡易圖表
-    c1, c2 = st.columns(2, gap="large")
-    with c1:
-        st.markdown("#### 🏃 近 7 日運動消耗 (kcal)")
-        days = [(datetime.now().date() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
-        cals = [sum(int(w["calories"] or 0) for w in workouts if w["date"] == ds) for ds in days]
-        fig_w = go.Figure(go.Bar(x=[d[5:] for d in days], y=cals, marker_color="#06B6D4"))
-        fig_w.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10), template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)")
-        st.plotly_chart(fig_w, use_container_width=True)
+        # 列 1：體態與晨間心率
+        r1_info, r1_b1, r1_b2 = st.columns([6, 2, 2])
+        hr_badge_html = ""
+        if hr_ev and hr_stats and hr_stats["count"] >= 2:
+            cls = "fp-badge-err" if hr_ev["severity"] >= 2 else ("fp-badge-warn" if hr_ev["severity"] == 1 else "fp-badge-ok")
+            hr_badge_html = f" <span class='{cls}'>{hr_ev['short_label']}</span>"
+        r1_info.markdown(
+            f"**體重 {latest_w or '--'} kg · 體脂 {latest_bf or '--'}%**  \n"
+            f"<span style='font-size:0.82rem;color:#6B7280;'>晨間心率：{latest_hr_rec['morning_hr'] if latest_hr_rec else '--'} bpm</span>{hr_badge_html}",
+            unsafe_allow_html=True,
+        )
+        if r1_b1.button("寫紀錄", key="home_body_add", type="primary", use_container_width=True):
+            _nav_to("health", health_tab="body", body_sub_view="add")
+        if r1_b2.button("看", key="home_body_view", use_container_width=True):
+            _nav_to("health", health_tab="body", body_sub_view="chart")
 
-    with c2:
-        st.markdown("#### ⚖️ 體重變化趨勢 (kg)")
-        w_df = pd.DataFrame([r for r in body if r["weight"]]).sort_values("date") if body else pd.DataFrame()
-        if not w_df.empty:
-            fig_b = go.Figure(go.Scatter(x=w_df["date"], y=w_df["weight"], mode="lines+markers", line=dict(color="#10B981", width=3)))
-            fig_b.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10), template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)")
-            st.plotly_chart(fig_b, use_container_width=True)
+        st.divider()
+
+        # 列 2：昨晚睡眠
+        r2_info, r2_b1, r2_b2 = st.columns([6, 2, 2])
+        slp_badge_html = ""
+        if slp_worst_ev and slp_dur_stats and slp_dur_stats["count"] >= 2:
+            cls = "fp-badge-err" if slp_worst_ev["severity"] >= 2 else ("fp-badge-warn" if slp_worst_ev["severity"] == 1 else "fp-badge-ok")
+            slp_badge_html = f" <span class='{cls}'>{slp_worst_ev['short_label']}</span>"
+        slp_txt = (
+            f"{latest_sleep['total_hours']}小時{latest_sleep['total_minutes']}分 · 分數 {latest_sleep['score']}"
+            if latest_sleep
+            else "尚未紀錄"
+        )
+        r2_info.markdown(
+            f"**昨晚睡眠：{slp_txt}**  \n"
+            f"<span style='font-size:0.82rem;color:#6B7280;'>來源：{latest_sleep['source'] if latest_sleep else 'Redmi Watch 4'}</span>{slp_badge_html}",
+            unsafe_allow_html=True,
+        )
+        if r2_b1.button("寫紀錄", key="home_slp_add", type="primary", use_container_width=True):
+            _nav_to("health", health_tab="sleep", sleep_sub_view="add")
+        if r2_b2.button("看", key="home_slp_view", use_container_width=True):
+            _nav_to("health", health_tab="sleep", sleep_sub_view="overview")
+
+        st.divider()
+
+        # 列 3：今日與近期運動
+        r3_info, r3_b1, r3_b2 = st.columns([6, 2, 2])
+        last_wk = workouts[0] if workouts else None
+        wk_sub = (
+            f"最近：{last_wk['date']} {last_wk['type']} {last_wk['duration']}分 ({last_wk['calories']} kcal)"
+            if last_wk
+            else "尚未有運動紀錄"
+        )
+        r3_info.markdown(
+            f"**今日運動消耗：{today_wk_cal} kcal ({len(today_wk)} 筆)**  \n"
+            f"<span style='font-size:0.82rem;color:#6B7280;'>{wk_sub}</span>",
+            unsafe_allow_html=True,
+        )
+        if r3_b1.button("寫紀錄", key="home_wk_add", type="primary", use_container_width=True):
+            _nav_to("workouts", workout_sub_view="add")
+        if r3_b2.button("同步", key="home_wk_sync", use_container_width=True):
+            _nav_to("workouts", workout_sub_view="sync")
+
+    # --- 卡片 3：禁食鬧鐘狀態 ---
+    with st.container(border=True):
+        f_l, f_r = st.columns([7, 3])
+        if fasting.get("is_active") and fasting.get("start_time_ms"):
+            end_dt = datetime.fromtimestamp(fasting["start_time_ms"] / 1000) + timedelta(hours=int(fasting["fast_hours"]))
+            rem_sec = max(0, int((end_dt - datetime.now()).total_seconds()))
+            rh, rm = divmod(rem_sec // 60, 60)
+            status_line = f"進行中（{fasting['plan']}）· 距開吃還剩 **{rh} 小時 {rm} 分**（預計 {end_dt.strftime('%m/%d %H:%M')}）"
         else:
-            st.info("尚未記錄體重，可打開左上角側邊欄點擊「載入範例資料」快速體驗！")
+            status_line = f"目前未啟動禁食（方案 {fasting['plan']} · 每日預計 {fasting['daily_start_time']} 開始）"
+        f_l.markdown(f"**⏱️ 禁食鬧鐘**  \n<span style='font-size:0.82rem;color:#6B7280;'>{status_line}</span>", unsafe_allow_html=True)
+        if f_r.button("打開鬧鐘", key="home_go_fast", use_container_width=True):
+            _nav_to("diet", diet_sub_view="fasting")
+
+    # --- 底部快捷大藥丸按鈕（對應附圖「+ 新客戶建檔與評估 / 排固定課程」） ---
+    q1, q2 = st.columns(2)
+    if q1.button("➕ 快速新增體重 / 晨間心率", type="primary", use_container_width=True, key="home_quick_body"):
+        _nav_to("health", health_tab="body", body_sub_view="add")
+    if q2.button("📸 直接拍照記錄這餐", use_container_width=True, key="home_quick_photo"):
+        _nav_to("diet", diet_sub_view="log", diet_mode_jump=0)
 
 
 # ============================================================================
-# 側邊欄：API Key、個人目標設定、範例資料與手機部署說明
+# 4. 畫面 E：「⚙️ 設定」獨立頁面（按需載入，不拖慢日常操作）
 # ============================================================================
 
-with st.sidebar:
-    st.title("⚡ FitPulse 設定")
+def render_settings_page() -> None:
+    st.markdown("### ⚙️ 系統設定與雲端資料庫")
 
-    # 雲端 / 本機資料庫狀態顯示（採快取避免每次點擊重複連線檢測）
-    if "db_status_cache" not in st.session_state:
-        st.session_state["db_status_cache"] = database.check_db_status()
-    db_stat = st.session_state["db_status_cache"]
-    if db_stat["ok"] and db_stat["mode"] == "supabase":
-        st.success(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
-    elif not db_stat["ok"]:
-        st.error(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
-    else:
-        st.info(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
+    # 雲端資料庫狀態卡
+    with st.container(border=True):
+        st.markdown("#### ☁️ 資料庫連線狀態")
+        if "db_status_cache" not in st.session_state:
+            st.session_state["db_status_cache"] = database.check_db_status()
+        db_stat = st.session_state["db_status_cache"]
+        if db_stat["ok"] and db_stat["mode"] == "supabase":
+            st.success(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
+        elif not db_stat["ok"]:
+            st.error(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
+        else:
+            st.info(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
 
-    if st.button("🔄 重新檢測資料庫連線", use_container_width=True):
-        st.session_state["db_status_cache"] = database.check_db_status()
-        st.rerun()
-
-    st.markdown("---")
-    api_key = st.text_input(
-        "Gemini API Key（選填）",
-        type="password",
-        help="若已在 Streamlit Secrets 設定 GEMINI_API_KEY 可留空；未設定則使用離線估算模式。",
-    )
-
-    st.markdown("---")
-    st.markdown("### 🎯 個人減脂目標")
-    g = database.get_setting("goals", database.DEFAULT_GOALS)
-    with st.form("goals_sidebar_form"):
-        tw = st.number_input("目標體重 (kg)", 30.0, 200.0, float(g["target_weight"]), 0.5)
-        tbf = st.number_input("目標體脂 (%)", 5.0, 50.0, float(g["target_body_fat"]), 0.5)
-        dcal = st.number_input("每日熱量目標 (kcal)", 1000, 5000, int(g["daily_calories"]), 50)
-        tp = st.number_input("蛋白質目標 (g)", 30, 400, int(g["protein_target"]), 5)
-        tc = st.number_input("碳水目標 (g)", 20, 600, int(g["carbs_target"]), 5)
-        tf = st.number_input("脂肪目標 (g)", 15, 200, int(g["fat_target"]), 5)
-        if st.form_submit_button("💾 儲存目標", use_container_width=True):
-            database.save_setting(
-                "goals",
-                {
-                    "target_weight": tw,
-                    "target_body_fat": tbf,
-                    "daily_calories": dcal,
-                    "protein_target": tp,
-                    "carbs_target": tc,
-                    "fat_target": tf,
-                },
-            )
-            st.success("已儲存個人目標！")
+        c1, c2 = st.columns(2)
+        if c1.button("🔄 重新檢測連線並同步最新雲端資料", use_container_width=True, type="primary"):
+            database.clear_cache()
+            st.session_state["db_status_cache"] = database.check_db_status()
+            st.success("已清除快取並重新同步雲端！")
+            st.rerun()
+        if c2.button("📦 載入範例資料（Redmi Watch 4）", use_container_width=True):
+            res = database.load_sample_data()
+            st.success(f"已載入 {res['added']} 筆範例資料！")
             st.rerun()
 
-    st.markdown("---")
-    st.markdown("### 🗄️ 資料管理")
-    if st.button("📦 載入範例資料（含 Redmi Watch 4）", use_container_width=True):
-        res = database.load_sample_data()
-        st.success(f"已載入 {res['added']} 筆範例資料！")
-        st.rerun()
-
-    st.download_button(
-        label="⬇️ 匯出全部資料備份 (JSON)",
-        data=database.export_all_data_json(),
-        file_name=f"fitpulse_backup_{datetime.now().strftime('%Y%m%d')}.json",
-        mime="application/json",
-        use_container_width=True,
-    )
-
-    if st.button("🗑️ 清空全部資料", use_container_width=True):
-        database.clear_all_data()
-        st.warning("已清空所有紀錄！")
-        st.rerun()
-
-    st.markdown("---")
-    with st.expander("📱 手機當作 App 使用教學"):
-        st.markdown(
-            """
-            1. 將這 7 個檔案上傳至 GitHub，免費部署至 **Streamlit Community Cloud**（會提供 HTTPS 網址，支援手機相機拍照）。
-            2. **iPhone (Safari)**：開啟網址 → 分享 →「加入主畫面」。
-            3. **Android (Chrome)**：開啟網址 → 右上角 `⋮` →「加到主畫面」。
-            """
+    # Gemini API Key 設定
+    with st.container(border=True):
+        st.markdown("#### ✨ Gemini AI 金鑰（選填）")
+        st.caption("若已在 Streamlit Cloud Secrets 設定 GEMINI_API_KEY 可留空；未設定則使用離線估算模式。")
+        st.text_input(
+            "臨時輸入 API Key",
+            type="password",
+            key="runtime_api_key",
+            placeholder="AIzaSy...",
         )
 
+    # 個人減脂目標
+    with st.container(border=True):
+        st.markdown("#### 🎯 個人減脂目標")
+        g = database.get_setting("goals", database.DEFAULT_GOALS)
+        with st.form("goals_page_form"):
+            r1 = st.columns(3)
+            tw = r1[0].number_input("目標體重 (kg)", 30.0, 200.0, float(g["target_weight"]), 0.5)
+            tbf = r1[1].number_input("目標體脂 (%)", 5.0, 50.0, float(g["target_body_fat"]), 0.5)
+            dcal = r1[2].number_input("每日熱量目標 (kcal)", 1000, 5000, int(g["daily_calories"]), 50)
+            r2 = st.columns(3)
+            tp = r2[0].number_input("蛋白質 (g)", 30, 400, int(g["protein_target"]), 5)
+            tc = r2[1].number_input("碳水 (g)", 20, 600, int(g["carbs_target"]), 5)
+            tf = r2[2].number_input("脂肪 (g)", 15, 200, int(g["fat_target"]), 5)
+            if st.form_submit_button("💾 儲存減脂目標", use_container_width=True, type="primary"):
+                database.save_setting(
+                    "goals",
+                    {
+                        "target_weight": tw,
+                        "target_body_fat": tbf,
+                        "daily_calories": dcal,
+                        "protein_target": tp,
+                        "carbs_target": tc,
+                        "fat_target": tf,
+                    },
+                )
+                st.success("已更新個人減脂目標！")
+                st.rerun()
+
+    # 按需備份與清除（只有點擊按鈕才產生備份 JSON，完全不拖慢其他頁面）
+    with st.container(border=True):
+        st.markdown("#### 🗄️ 資料備份與重置")
+        b1, b2 = st.columns(2)
+        if b1.button("📦 產生完整 JSON 備份檔", use_container_width=True):
+            st.session_state["backup_json_ready"] = database.export_all_data_json()
+        if b2.button("🗑️ 清空全部紀錄", use_container_width=True):
+            database.clear_all_data()
+            st.session_state.pop("backup_json_ready", None)
+            st.warning("已清空全部紀錄！")
+            st.rerun()
+
+        if "backup_json_ready" in st.session_state:
+            st.download_button(
+                label="⬇️ 下載 JSON 備份檔",
+                data=st.session_state["backup_json_ready"],
+                file_name=f"fitpulse_backup_{datetime.now().strftime('%Y%m%d')}.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+
 
 # ============================================================================
-# 主畫面：按需執行功能按鈕列（點哪個按鈕才執行該模組）
+# 5. 頂部輕量品牌列 ＋ 主路由 ＋ 固定底部導覽列
 # ============================================================================
-
-st.markdown("## ⚡ FitPulse 減脂監控中心（多檔案按需執行版）")
 
 if "active_module" not in st.session_state:
-    st.session_state["active_module"] = "dashboard"
+    st.session_state["active_module"] = "today"
 
-MODULES = [
-    ("dashboard", "📊 總覽儀表板"),
-    ("body", "⚖️ 身體與晨間心率"),
-    ("sleep", "🌙 睡眠監控"),
-    ("workouts", "🏀 運動與手錶同步"),
-    ("diet", "🍽️ AI 飲食・洞察・鬧鐘"),
-]
+# 頂部極簡品牌列（對應附圖頂部 Logo 與右上角功能鈕）
+tb_left, tb_sync = st.columns([8, 2])
+tb_left.markdown(
+    """
+    <div style="padding-top:4px;">
+      <span class="fp-brand-title">⚡ FitPulse 減脂監控</span>
+      <span class="fp-brand-sub"> · Rebuild Body Lab</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+if tb_sync.button("🔄 同步", key="top_sync_btn", use_container_width=True):
+    database.clear_cache()
+    st.rerun()
 
-btn_cols = st.columns(len(MODULES))
-for idx, (mod_id, mod_label) in enumerate(MODULES):
-    is_cur = st.session_state["active_module"] == mod_id
-    if btn_cols[idx].button(
-        mod_label,
-        key=f"nav_btn_{mod_id}",
-        use_container_width=True,
-        type="primary" if is_cur else "secondary",
-    ):
-        st.session_state["active_module"] = mod_id
-        st.rerun()
+st.markdown("<hr style='margin:6px 0 16px 0;border:none;border-top:1px solid #E5E0D5;'>", unsafe_allow_html=True)
 
-st.markdown("---")
-
-# 嚴格按需路由：只執行目前點選的單一模組
+# 嚴格按需路由：只渲染目前選中的單一頁面
 active = st.session_state["active_module"]
-if active == "dashboard":
-    render_dashboard_module()
-elif active == "body":
-    views_health.render_body_hr_module()
-elif active == "sleep":
-    views_health.render_sleep_module(api_key=api_key)
+runtime_api_key = st.session_state.get("runtime_api_key", "")
+
+if active == "today":
+    render_today_home()
+elif active == "health":
+    views_health.render_health_hub(api_key=runtime_api_key)
 elif active == "workouts":
     views_activity_diet.render_workouts_module()
 elif active == "diet":
-    views_activity_diet.render_diet_fasting_module(api_key=api_key)
+    views_activity_diet.render_diet_fasting_module(api_key=runtime_api_key)
+elif active == "settings":
+    render_settings_page()
+
+# 底部固定導覽列（對應附圖底部按鈕切換列）
+NAV_ITEMS = [
+    ("today", "☀️ 今天"),
+    ("health", "❤️ 身體睡眠"),
+    ("workouts", "🏀 運動"),
+    ("diet", "🍽️ 飲食洞察"),
+    ("settings", "⚙️ 設定"),
+]
+
+
+def _render_nav_buttons() -> None:
+    cols = st.columns(len(NAV_ITEMS))
+    for idx, (mod_id, label) in enumerate(NAV_ITEMS):
+        if cols[idx].button(
+            label,
+            key=f"bottom_nav_{mod_id}",
+            use_container_width=True,
+            type="primary" if active == mod_id else "secondary",
+        ):
+            st.session_state["active_module"] = mod_id
+            st.rerun()
+
+
+if _HAS_CONTAINER_KEY:
+    with st.container(key="fp_bottom_nav"):
+        _render_nav_buttons()
+else:
+    st.markdown("---")
+    _render_nav_buttons()
