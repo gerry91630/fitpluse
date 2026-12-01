@@ -2,7 +2,9 @@
 views_activity_diet.py
 獨立封裝兩個高互動模組（皆按需點選按鈕才執行）：
 1. render_workouts_module()：籃球/羽球/匹克球/跑步紀錄 + 小米手錶 GPX/TCX/CSV 與 JSON 增量去重同步（已移除 .fit 需求）
-2. render_diet_fasting_module()：
+2. render_diet_fasting_module()：AI 拍照/相簿辨識、AI 搜尋食物、手動克數微調、AI 每日營養洞察與間歇性禁食鬧鐘
+"""
+
 import inspect
 import json
 import time
