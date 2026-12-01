@@ -30,164 +30,186 @@ import database
 # ============================================================================
 
 def render_workouts_module() -> None:
-    st.subheader("🏀 運動紀錄與小米手錶增量同步")
-    st.caption("支援籃球、羽球、匹克球、跑步等 MET 估算；提供 GPX/TCX/CSV 與手機捷徑 JSON 增量去重同步（已同步過直接跳過）。")
+    if "workout_sub_view" not in st.session_state:
+        st.session_state["workout_sub_view"] = "list"
 
     body_records = database.fetch_body_metrics()
     latest_weight = next((float(r["weight"]) for r in body_records if r["weight"]), 75.0)
     workouts = database.fetch_workouts()
 
-    # 小米手錶同步中心（可折疊，點選才執行）
-    with st.expander("⌚ 小米手錶 (Redmi Watch 4) 同步與藍牙心率教學", expanded=True):
-        sync_tab1, sync_tab2, sync_tab3 = st.tabs(
-            ["📂 GPX / TCX / CSV 增量匯入", "📱 手機全數據一鍵增量同步 (JSON)", "📘 藍牙心率與手錶同步教學"]
-        )
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_cal = sum(int(w["calories"] or 0) for w in workouts if w["date"] == today_str)
+    week_days = {(datetime.now().date() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)}
+    week_cal = sum(int(w["calories"] or 0) for w in workouts if w["date"] in week_days)
+    week_cnt = sum(1 for w in workouts if w["date"] in week_days)
 
-        with sync_tab1:
-            st.caption("可一次多選多個檔案，系統會自動比對 sync_key，只寫入尚未同步的新運動紀錄。")
-            files = st.file_uploader(
-                "上傳小米手錶匯出檔（支援 .gpx / .tcx / .csv）",
-                type=["gpx", "tcx", "csv"],
-                accept_multiple_files=True,
-                key="watch_file_uploader",
+    with st.container(border=True):
+        st.markdown("#### 🏀 運動與小米手錶同步")
+        k1, k2, k3 = st.columns(3)
+        k1.metric("今日運動消耗", f"{today_cal} kcal")
+        k2.metric("近 7 日消耗", f"{week_cal} kcal")
+        k3.metric("近 7 日次數", f"{week_cnt} 次")
+
+        b1, b2, b3 = st.columns(3)
+        if b1.button("📋 運動紀錄", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "list" else "secondary", key="w_sub_list"):
+            st.session_state["workout_sub_view"] = "list"
+            st.rerun()
+        if b2.button("➕ 寫運動紀錄", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "add" else "secondary", key="w_sub_add"):
+            st.session_state["workout_sub_view"] = "add"
+            st.rerun()
+        if b3.button("⌚ 小米手錶同步", use_container_width=True, type="primary" if st.session_state["workout_sub_view"] == "sync" else "secondary", key="w_sub_sync"):
+            st.session_state["workout_sub_view"] = "sync"
+            st.rerun()
+
+    sub = st.session_state["workout_sub_view"]
+
+    if sub == "sync":
+        with st.container(border=True):
+            sync_tab1, sync_tab2, sync_tab3 = st.tabs(
+                ["📂 GPX / TCX / CSV 增量匯入", "📱 手機 JSON 一鍵同步", "📘 手錶同步教學"]
             )
-            if st.button("⚡ 執行檔案增量去重同步", disabled=not files, type="primary"):
-                parsed_list = []
-                errors = []
-                for f in files:
-                    ext = f.name.split(".")[-1].lower()
-                    text = f.getvalue().decode("utf-8", errors="ignore")
-                    try:
-                        if ext == "gpx":
-                            parsed_list.append(analytics.parse_gpx(text, latest_weight))
-                        elif ext == "tcx":
-                            parsed_list.append(analytics.parse_tcx(text, latest_weight))
-                        elif ext == "csv":
-                            parsed_list.extend(analytics.parse_csv_workouts(text, latest_weight))
-                    except Exception as e:
-                        errors.append(f"{f.name}: {e}")
-                if parsed_list:
-                    report = database.run_incremental_sync({"workouts": parsed_list})
-                    st.success(
-                        f"增量同步完成 ({report['time']})：掃描 {report['scanned']} 筆 ➔ 新增 {report['added']} 筆 / 跳過重複 {report['skipped']} 筆！"
-                    )
-                if errors:
-                    st.error("部分檔案解析失敗：" + "；".join(errors))
-                if parsed_list:
-                    st.rerun()
-
-        with sync_tab2:
-            st.caption("將手機「iOS 捷徑（讀取 Apple 健康 ← 小米運動健康）」產生的 JSON 貼入，一次增量同步運動＋睡眠＋晨間心率。")
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            sample_bundle = {
-                "workouts": [
-                    {
-                        "date": today_str,
-                        "start_timestamp": 1796112000,
-                        "type": "匹克球",
-                        "sub_type": "競技比賽",
-                        "duration": 50,
-                        "distance": None,
-                        "avg_hr": 138,
-                        "calories": 410,
-                        "source": "Redmi Watch 4 增量同步",
-                        "note": "透過手機健康捷徑同步",
-                    }
-                ],
-                "sleep_logs": [],
-                "morning_hrs": [{"date": today_str, "morning_hr": 60, "note": "Redmi Watch 4 晨間靜息心率"}],
-            }
-            bundle_str = st.text_area(
-                "貼上 JSON 同步包",
-                height=130,
-                placeholder=json.dumps(sample_bundle, ensure_ascii=False, indent=2),
-            )
-            bc1, bc2 = st.columns(2)
-            if bc1.button("⚡ 執行貼上 JSON 增量同步", use_container_width=True, type="primary"):
-                try:
-                    parsed_bundle = json.loads(bundle_str)
-                    rep = database.run_incremental_sync(parsed_bundle)
-                    st.success(f"同步完成：掃描 {rep['scanned']} 筆 ➔ 新增 {rep['added']} 筆 / 已同步跳過 {rep['skipped']} 筆")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"JSON 格式錯誤：{e}")
-            if bc2.button("🧪 測試手錶全數據增量同步（重複點擊會自動跳過）", use_container_width=True):
-                rep = database.run_incremental_sync(sample_bundle)
-                st.info(f"測試結果 ({rep['time']})：掃描 {rep['scanned']} 筆 ➔ 新增 {rep['added']} 筆 / 跳過重複 {rep['skipped']} 筆")
-                if rep["added"] > 0:
-                    st.rerun()
-
-        with sync_tab3:
-            st.markdown(
-                """
-                **Redmi Watch 4 / 小米手錶與手機連線方式：**
-                1. **最省力同步（iPhone / Android）**：在「小米運動健康 App」開啟同步至 **Apple 健康**（iOS）或 **Health Connect**（Android），再用 iOS 捷徑將當日尚未同步的運動、睡眠、晨間心率打包成 JSON，貼到左側「一鍵增量同步」，已同步紀錄會自動跳過。
-                2. **匯出軌跡檔（GPX / TCX / CSV）**：於小米運動健康綁定 Strava 後，從 Strava 下載 `.gpx` 或 `.tcx` 多選上傳即可增量匯入。
-                3. **藍牙心率廣播設定**：在 Redmi Watch 4 進入 `設定 → 心率 → 開啟心率廣播`（或在運動中開啟心率共享），即可供支援標準 BLE 心率服務 (`0x180D`) 的裝置讀取即時心率。
-                """
-            )
-
-    # 左側新增運動表單 / 右側歷史紀錄
-    col_l, col_r = st.columns([5, 7], gap="large")
-    with col_l:
-        st.markdown("#### ➕ 新增運動紀錄")
-        sport_type = st.selectbox(
-            "運動項目",
-            list(analytics.SPORT_CATALOG.keys()),
-            format_func=lambda k: f"{analytics.SPORT_CATALOG[k]['icon']} {k}",
-        )
-        sub_options = analytics.SPORT_CATALOG[sport_type]["sub_types"]
-        sub_label = st.selectbox("強度 / 類型", [s[0] for s in sub_options])
-        met_val = next(s[1] for s in sub_options if s[0] == sub_label)
-
-        with st.form("workout_add_form", clear_on_submit=True):
-            w_date = st.date_input("日期", value=datetime.now().date())
-            c1, c2 = st.columns(2)
-            duration = c1.number_input("運動時長 (分鐘)", min_value=1, max_value=600, value=60, step=5)
-            est_cal = analytics.calc_met_calories(met_val, latest_weight, duration)
-            cal_input = c2.number_input(f"消耗熱量 (0=自動估算約 {est_cal} kcal)", min_value=0, max_value=5000, value=0)
-            c3, c4 = st.columns(2)
-            dist_val = c3.number_input("距離 (km，0 表不填)", min_value=0.0, max_value=200.0, value=0.0, step=0.1)
-            hr_val = c4.number_input("平均心率 (bpm，0 表不填)", min_value=0, max_value=230, value=0, step=1)
-            note = st.text_input("備註（選填）", placeholder="例：全場五對五、河濱慢跑")
-
-            if st.form_submit_button("💾 儲存運動紀錄", use_container_width=True, type="primary"):
-                final_cal = cal_input if cal_input > 0 else analytics.calc_met_calories(met_val, latest_weight, duration)
-                database.add_workout(
-                    {
-                        "date": w_date.strftime("%Y-%m-%d"),
-                        "start_timestamp": int(time.time()),
-                        "type": sport_type,
-                        "sub_type": sub_label,
-                        "duration": duration,
-                        "distance": dist_val if dist_val > 0 else None,
-                        "avg_hr": hr_val if hr_val > 0 else None,
-                        "calories": final_cal,
-                        "source": "手動紀錄",
-                        "note": note.strip(),
-                    }
+            with sync_tab1:
+                st.caption("可多選檔案，系統依 sync_key 自動跳過已同步紀錄。")
+                files = st.file_uploader(
+                    "上傳運動軌跡檔（支援 .gpx / .tcx / .csv）",
+                    type=["gpx", "tcx", "csv"],
+                    accept_multiple_files=True,
+                    key="watch_file_uploader",
                 )
-                st.success(f"已新增 {sport_type} ({final_cal} kcal)！")
-                st.rerun()
+                if st.button("⚡ 執行檔案增量去重同步", disabled=not files, type="primary"):
+                    parsed_list, errors = [], []
+                    for f in files:
+                        ext = f.name.split(".")[-1].lower()
+                        text = f.getvalue().decode("utf-8", errors="ignore")
+                        try:
+                            if ext == "gpx":
+                                parsed_list.append(analytics.parse_gpx(text, latest_weight))
+                            elif ext == "tcx":
+                                parsed_list.append(analytics.parse_tcx(text, latest_weight))
+                            elif ext == "csv":
+                                parsed_list.extend(analytics.parse_csv_workouts(text, latest_weight))
+                        except Exception as e:
+                            errors.append(f"{f.name}: {e}")
+                    if parsed_list:
+                        rep = database.run_incremental_sync({"workouts": parsed_list})
+                        st.success(f"同步完成 ({rep['time']})：掃描 {rep['scanned']} 筆 ➔ 新增 {rep['added']} 筆 / 跳過重複 {rep['skipped']} 筆")
+                    if errors:
+                        st.error("部分檔案解析失敗：" + "；".join(errors))
+                    if parsed_list:
+                        st.rerun()
 
-    with col_r:
-        st.markdown(f"#### 📋 運動紀錄時間軸 ({len(workouts)} 筆)")
-        if workouts:
-            df = pd.DataFrame(workouts)[["id", "date", "type", "sub_type", "duration", "distance", "avg_hr", "calories", "source", "note"]]
-            df.columns = ["ID", "日期", "項目", "類型", "分鐘", "距離(km)", "心率", "消耗(kcal)", "來源", "備註"]
-            st.dataframe(df, use_container_width=True, hide_index=True)
+            with sync_tab2:
+                st.caption("貼上 iOS 捷徑（Apple 健康 ← 小米運動健康）匯出的 JSON，一次增量同步運動＋睡眠＋晨間心率。")
+                sample_bundle = {
+                    "workouts": [
+                        {
+                            "date": today_str,
+                            "start_timestamp": 1796112000,
+                            "type": "匹克球",
+                            "sub_type": "競技比賽",
+                            "duration": 50,
+                            "distance": None,
+                            "avg_hr": 138,
+                            "calories": 410,
+                            "source": "Redmi Watch 4 增量同步",
+                            "note": "透過手機健康捷徑同步",
+                        }
+                    ],
+                    "sleep_logs": [],
+                    "morning_hrs": [{"date": today_str, "morning_hr": 60, "note": "Redmi Watch 4 晨間心率"}],
+                }
+                bundle_str = st.text_area("貼上 JSON 同步包", height=130, placeholder=json.dumps(sample_bundle, ensure_ascii=False, indent=2))
+                bc1, bc2 = st.columns(2)
+                if bc1.button("⚡ 執行 JSON 增量同步", use_container_width=True, type="primary"):
+                    try:
+                        rep = database.run_incremental_sync(json.loads(bundle_str))
+                        st.success(f"同步完成：掃描 {rep['scanned']} 筆 ➔ 新增 {rep['added']} 筆 / 跳過 {rep['skipped']} 筆")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"JSON 格式錯誤：{e}")
+                if bc2.button("🧪 測試增量去重同步", use_container_width=True):
+                    rep = database.run_incremental_sync(sample_bundle)
+                    st.info(f"測試結果 ({rep['time']})：新增 {rep['added']} 筆 / 跳過重複 {rep['skipped']} 筆")
+                    if rep["added"] > 0:
+                        st.rerun()
 
-            dc1, dc2 = st.columns([3, 1])
-            del_id = dc1.selectbox(
-                "選擇要刪除的運動紀錄",
-                options=[w["id"] for w in workouts],
-                format_func=lambda wid: next(f"#{w['id']} {w['date']} {w['type']} ({w['calories']} kcal)" for w in workouts if w["id"] == wid),
+            with sync_tab3:
+                st.markdown(
+                    """
+                    **Redmi Watch 4 / 小米手錶與手機同步方式：**
+                    1. **手機捷徑一鍵同步**：小米運動健康開啟同步至 **Apple 健康**（iOS）或 **Health Connect**（Android），用捷徑打包 JSON 貼入即自動去重同步。
+                    2. **GPX / TCX 匯出**：小米運動健康綁定 Strava 後，下載 `.gpx` 或 `.tcx` 多選上傳即可。
+                    3. **藍牙心率廣播**：在手錶 `設定 → 心率 → 開啟心率廣播`，可供標準 BLE 心率裝置 (`0x180D`) 讀取即時心率。
+                    """
+                )
+
+    elif sub == "add":
+        with st.container(border=True):
+            st.markdown("#### ➕ 新增運動紀錄")
+            sport_type = st.selectbox(
+                "運動項目",
+                list(analytics.SPORT_CATALOG.keys()),
+                format_func=lambda k: f"{analytics.SPORT_CATALOG[k]['icon']} {k}",
             )
-            if dc2.button("🗑️ 刪除", key="del_wk_btn", use_container_width=True):
-                database.delete_workout(del_id)
-                st.rerun()
-        else:
-            st.info("尚無運動紀錄。")
+            sub_options = analytics.SPORT_CATALOG[sport_type]["sub_types"]
+            sub_label = st.selectbox("強度 / 類型", [s[0] for s in sub_options])
+            met_val = next(s[1] for s in sub_options if s[0] == sub_label)
+
+            with st.form("workout_add_form", clear_on_submit=True):
+                w_date = st.date_input("日期", value=datetime.now().date())
+                c1, c2 = st.columns(2)
+                duration = c1.number_input("時長 (分鐘)", min_value=1, max_value=600, value=60, step=5)
+                est_cal = analytics.calc_met_calories(met_val, latest_weight, duration)
+                cal_input = c2.number_input(f"消耗熱量 (0=估算約 {est_cal} kcal)", min_value=0, max_value=5000, value=0)
+                c3, c4 = st.columns(2)
+                dist_val = c3.number_input("距離 (km，0 表不填)", min_value=0.0, max_value=200.0, value=0.0, step=0.1)
+                hr_val = c4.number_input("平均心率 (bpm，0 表不填)", min_value=0, max_value=230, value=0, step=1)
+                note = st.text_input("備註（選填）", placeholder="例：全場五對五、河濱慢跑")
+
+                if st.form_submit_button("💾 儲存運動紀錄", use_container_width=True, type="primary"):
+                    final_cal = cal_input if cal_input > 0 else analytics.calc_met_calories(met_val, latest_weight, duration)
+                    try:
+                        database.add_workout(
+                            {
+                                "date": w_date.strftime("%Y-%m-%d"),
+                                "start_timestamp": int(time.time()),
+                                "type": sport_type,
+                                "sub_type": sub_label,
+                                "duration": duration,
+                                "distance": dist_val if dist_val > 0 else None,
+                                "avg_hr": hr_val if hr_val > 0 else None,
+                                "calories": final_cal,
+                                "source": "手動紀錄",
+                                "note": note.strip(),
+                            }
+                        )
+                        st.session_state["workout_sub_view"] = "list"
+                        st.success(f"已新增 {sport_type} ({final_cal} kcal)！")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"儲存運動失敗：{e}")
+
+    else:
+        with st.container(border=True):
+            st.markdown(f"#### 📋 運動紀錄清單 ({len(workouts)} 筆)")
+            if workouts:
+                df = pd.DataFrame(workouts)[["date", "type", "sub_type", "duration", "distance", "avg_hr", "calories", "source", "note"]]
+                df.columns = ["日期", "項目", "類型", "分鐘", "距離(km)", "心率", "消耗(kcal)", "來源", "備註"]
+                st.dataframe(df, use_container_width=True, hide_index=True)
+
+                dc1, dc2 = st.columns([3, 1])
+                del_id = dc1.selectbox(
+                    "刪除指定運動紀錄",
+                    options=[w["id"] for w in workouts],
+                    format_func=lambda wid: next(
+                        f"{w['date']} {w['type']} ({w['calories']} kcal)" for w in workouts if w["id"] == wid
+                    ),
+                )
+                if dc2.button("🗑️ 刪除", key="del_wk_btn", use_container_width=True):
+                    database.delete_workout(del_id)
+                    st.rerun()
+            else:
+                st.info("尚無運動紀錄，點上方「➕ 寫運動紀錄」或「⌚ 小米手錶同步」新增。")
 
 
 # ============================================================================
@@ -279,16 +301,16 @@ def _render_daily_insight_view(
                 r=values + [values[0]],
                 theta=categories + [categories[0]],
                 fill="toself",
-                fillcolor="rgba(56, 189, 248, 0.30)",
-                line=dict(color="#38BDF8", width=2.5),
+                fillcolor="rgba(124, 101, 69, 0.22)",
+                line=dict(color="#7C6545", width=2.5),
             )
         )
         fig_radar.update_layout(
             polar=dict(radialaxis=dict(visible=True, range=[0, 100], showticklabels=False)),
             showlegend=False,
-            height=300,
+            height=290,
             margin=dict(l=30, r=30, t=20, b=20),
-            template="plotly_dark",
+            template="plotly_white",
             paper_bgcolor="rgba(0,0,0,0)",
         )
         st.plotly_chart(fig_radar, use_container_width=True)
@@ -329,9 +351,9 @@ def _render_daily_insight_view(
         st.markdown("#### 🍽️ 餐點熱量分配（已攝入 vs 目標）")
         mdf = pd.DataFrame(insight["meals_chart"])
         fig_m = go.Figure()
-        fig_m.add_trace(go.Bar(name="已攝入", x=mdf["餐別"], y=mdf["已攝入"], marker_color="#3B82F6"))
-        fig_m.add_trace(go.Bar(name="目標", x=mdf["餐別"], y=mdf["目標"], marker_color="rgba(56,189,248,0.35)"))
-        fig_m.update_layout(barmode="group", height=240, margin=dict(l=10, r=10, t=10, b=10), template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)")
+        fig_m.add_trace(go.Bar(name="已攝入", x=mdf["餐別"], y=mdf["已攝入"], marker_color="#7C6545"))
+        fig_m.add_trace(go.Bar(name="目標", x=mdf["餐別"], y=mdf["目標"], marker_color="rgba(196,181,158,0.55)"))
+        fig_m.update_layout(barmode="group", height=230, margin=dict(l=10, r=10, t=10, b=10), template="plotly_white", paper_bgcolor="rgba(0,0,0,0)")
         st.plotly_chart(fig_m, use_container_width=True)
         st.caption(f"“{insight['meals_comment']}”")
 
@@ -344,8 +366,8 @@ def _render_daily_insight_view(
                 "項數": [div["grains"], div["vegetables"], div["fruits"], div["protein"], div["dairy"], div["healthyFat"]],
             }
         )
-        fig_d = go.Figure(go.Bar(y=div_df["類別"], x=div_df["項數"], orientation="h", marker_color="#22D3EE"))
-        fig_d.update_layout(height=240, margin=dict(l=10, r=10, t=10, b=10), template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", yaxis=dict(autorange="reversed"))
+        fig_d = go.Figure(go.Bar(y=div_df["類別"], x=div_df["項數"], orientation="h", marker_color="#10B981"))
+        fig_d.update_layout(height=230, margin=dict(l=10, r=10, t=10, b=10), template="plotly_white", paper_bgcolor="rgba(0,0,0,0)", yaxis=dict(autorange="reversed"))
         st.plotly_chart(fig_d, use_container_width=True)
         st.caption(f"“{insight['diversity_comment']}”")
 
@@ -357,9 +379,9 @@ def _render_daily_insight_view(
         timeline_html = "<div style='display:grid;grid-template-columns:repeat(12,1fr);gap:6px;margin:10px 0;'>"
         for h in range(24):
             active = h in eh
-            bg = "#8B5CF6" if active else "#1E293B"
+            bg = "#7C6545" if active else "#E5E0D5"
             flag = "🚩" if active else ""
-            timeline_html += f"<div style='text-align:center;'><div style='font-size:11px;height:16px;'>{flag}</div><div style='height:10px;border-radius:6px;background:{bg};'></div><div style='font-size:10px;color:#94A3B8;'>{h:02d}</div></div>"
+            timeline_html += f"<div style='text-align:center;'><div style='font-size:11px;height:16px;'>{flag}</div><div style='height:10px;border-radius:6px;background:{bg};'></div><div style='font-size:10px;color:#6B7280;'>{h:02d}</div></div>"
         timeline_html += "</div>"
         st.markdown(timeline_html, unsafe_allow_html=True)
         st.caption(f"“{insight['interval_comment']}”")
@@ -425,21 +447,21 @@ def _render_fasting_alarm_view() -> None:
         pre_on = "true" if fasting.get("pre_alarm_15min", True) else "false"
 
         html_timer = f"""
-        <div style="background:#0F172A;border:1px solid #334155;border-radius:16px;padding:22px;color:#F8FAFC;font-family:sans-serif;text-align:center;">
-          <div style="font-size:13px;color:#38BDF8;font-weight:bold;margin-bottom:6px;">
+        <div style="background:#FFFFFF;border:1px solid #E5E0D5;border-radius:16px;padding:22px;color:#1F2937;font-family:sans-serif;text-align:center;">
+          <div style="font-size:13px;color:#7C6545;font-weight:bold;margin-bottom:6px;">
             方案：{fasting['plan']} ({fast_hours} 小時禁食)
           </div>
-          <div id="statusLabel" style="font-size:12px;color:#94A3B8;margin-bottom:4px;">
+          <div id="statusLabel" style="font-size:12px;color:#6B7280;margin-bottom:4px;">
             {'計算中...' if is_active else '尚未開始禁食'}
           </div>
-          <div id="clock" style="font-size:42px;font-family:monospace;font-weight:bold;letter-spacing:2px;margin:6px 0;">
+          <div id="clock" style="font-size:40px;font-family:monospace;font-weight:bold;letter-spacing:2px;color:#1F2937;margin:6px 0;">
             {fast_hours:02d}:00:00
           </div>
-          <div id="stageBox" style="margin:12px 0;padding:10px;border-radius:10px;background:#1E293B;font-size:12px;color:#CBD5E1;">
+          <div id="stageBox" style="margin:12px 0;padding:10px;border-radius:10px;background:#F5F2EB;font-size:12px;color:#4B5563;">
             啟動禁食後將即時顯示身體燃脂階段（消化吸收 → 血糖平穩 → 黃金燃脂 → 深度自噬）
           </div>
-          <div id="alarmBanner" style="display:none;margin:10px 0;padding:10px;border-radius:10px;background:#064E3B;border:1px solid #10B981;color:#A7F3D0;font-weight:bold;font-size:13px;"></div>
-          <button onclick="playChime()" style="margin-top:8px;padding:8px 16px;border-radius:10px;border:1px solid #F59E0B;background:rgba(245,158,11,0.15);color:#FCD34D;font-weight:bold;cursor:pointer;font-size:12px;">
+          <div id="alarmBanner" style="display:none;margin:10px 0;padding:10px;border-radius:10px;background:#ECFDF5;border:1px solid #10B981;color:#065F46;font-weight:bold;font-size:13px;"></div>
+          <button onclick="playChime()" style="margin-top:8px;padding:8px 18px;border-radius:999px;border:1px solid #C8BFA8;background:#FFFFFF;color:#7C6545;font-weight:bold;cursor:pointer;font-size:12px;">
             🔔 測試鬧鐘和弦鈴聲
           </button>
         </div>
@@ -574,41 +596,38 @@ def _render_fasting_alarm_view() -> None:
 
 def render_diet_fasting_module(api_key: str = "") -> None:
     goals = database.get_setting("goals", database.DEFAULT_GOALS)
-    st.subheader("🍽️ AI 飲食掃描、每日洞察與禁食鬧鐘")
 
-    top_c1, top_c2 = st.columns([3, 7])
-    selected_date = top_c1.date_input("檢視 / 記錄日期", value=datetime.now().date(), key="diet_date_picker")
-    date_str = selected_date.strftime("%Y-%m-%d")
-    day_meals = database.fetch_meals(date_str)
+    with st.container(border=True):
+        top_c1, top_c2 = st.columns([4, 6])
+        selected_date = top_c1.date_input("檢視 / 記錄日期", value=datetime.now().date(), key="diet_date_picker")
+        date_str = selected_date.strftime("%Y-%m-%d")
+        day_meals = database.fetch_meals(date_str)
 
-    tot_cal = round(sum(float(m["calories"]) for m in day_meals))
-    tot_p = round(sum(float(m["protein_g"]) for m in day_meals), 1)
-    tot_c = round(sum(float(m["carbs_g"]) for m in day_meals), 1)
-    tot_f = round(sum(float(m["fat_g"]) for m in day_meals), 1)
+        tot_cal = round(sum(float(m["calories"]) for m in day_meals))
+        tot_p = round(sum(float(m["protein_g"]) for m in day_meals), 1)
+        tot_c = round(sum(float(m["carbs_g"]) for m in day_meals), 1)
+        tot_f = round(sum(float(m["fat_g"]) for m in day_meals), 1)
 
-    with top_c2:
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("當日熱量", f"{tot_cal} kcal", f"目標 {goals['daily_calories']}")
-        k2.metric("蛋白質", f"{tot_p} g", f"目標 {goals['protein_target']}g")
-        k3.metric("碳水", f"{tot_c} g", f"目標 {goals['carbs_target']}g")
-        k4.metric("脂肪", f"{tot_f} g", f"目標 {goals['fat_target']}g")
+        with top_c2:
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("熱量", f"{tot_cal}", f"目標 {goals['daily_calories']}")
+            k2.metric("蛋白", f"{tot_p}g", f"{goals['protein_target']}g")
+            k3.metric("碳水", f"{tot_c}g", f"{goals['carbs_target']}g")
+            k4.metric("脂肪", f"{tot_f}g", f"{goals['fat_target']}g")
 
-    # 子功能按鈕分流（點擊哪個按鈕才執行該子功能）
-    if "diet_sub_view" not in st.session_state:
-        st.session_state["diet_sub_view"] = "log"
+        if "diet_sub_view" not in st.session_state:
+            st.session_state["diet_sub_view"] = "log"
 
-    b1, b2, b3 = st.columns(3)
-    if b1.button("📝 飲食記錄（拍照 / AI搜尋 / 微調）", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "log" else "secondary"):
-        st.session_state["diet_sub_view"] = "log"
-        st.rerun()
-    if b2.button("✨ AI 每日營養洞察", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "insight" else "secondary"):
-        st.session_state["diet_sub_view"] = "insight"
-        st.rerun()
-    if b3.button("⏱️ 禁食計時與鬧鐘", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "fasting" else "secondary"):
-        st.session_state["diet_sub_view"] = "fasting"
-        st.rerun()
-
-    st.markdown("---")
+        b1, b2, b3 = st.columns(3)
+        if b1.button("📝 飲食記錄", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "log" else "secondary", key="d_sub_log"):
+            st.session_state["diet_sub_view"] = "log"
+            st.rerun()
+        if b2.button("✨ AI 每日洞察", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "insight" else "secondary", key="d_sub_ins"):
+            st.session_state["diet_sub_view"] = "insight"
+            st.rerun()
+        if b3.button("⏱️ 禁食鬧鐘", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "fasting" else "secondary", key="d_sub_fast"):
+            st.session_state["diet_sub_view"] = "fasting"
+            st.rerun()
 
     if st.session_state["diet_sub_view"] == "insight":
         _render_daily_insight_view(date_str, day_meals, goals, api_key)
@@ -618,32 +637,32 @@ def render_diet_fasting_module(api_key: str = "") -> None:
         _render_fasting_alarm_view()
         return
 
-    # --- 子功能 A：飲食記錄 ---
-    col_in, col_list = st.columns([6, 6], gap="large")
-    with col_in:
+    # --- 子功能 A：飲食記錄（支援從首頁直接切到拍照或搜尋模式） ---
+    mode_options = ["📸 直接拍照 / 上傳掃描", "🔍 AI 搜尋食物營養", "🎛️ 手動克數輸入"]
+    default_mode_idx = st.session_state.pop("diet_mode_jump", None)
+    if default_mode_idx is not None:
+        st.session_state["diet_record_mode"] = mode_options[default_mode_idx]
+
+    with st.container(border=True):
         mc1, mc2 = st.columns(2)
         meal_type = mc1.selectbox("餐別", analytics.MEAL_TYPES, index=1)
         meal_time = mc2.time_input("進食時間", value=datetime.now().time().replace(second=0, microsecond=0)).strftime("%H:%M")
 
         mode = st.radio(
             "選擇記錄方式",
-            ["📸 直接拍照 / 上傳掃描", "🔍 AI 搜尋食物營養", "🎛️ 手動克數輸入"],
+            mode_options,
             horizontal=True,
+            key="diet_record_mode",
         )
 
         # 模式 1：直接拍照 / 相簿上傳 AI 辨識
         if mode == "📸 直接拍照 / 上傳掃描":
-            use_cam = st.toggle("開啟即時相機拍攝（平時關閉以節省手機電量）", value=False)
-            img_file = None
-            if use_cam:
-                img_file = st.camera_input("拍攝餐點照片")
-            else:
-                img_file = st.file_uploader("從相簿選擇餐點照片", type=["jpg", "jpeg", "png"])
+            use_cam = st.toggle("開啟即時相機拍攝（平時關閉省電）", value=False)
+            img_file = st.camera_input("拍攝餐點照片") if use_cam else st.file_uploader("從相簿選擇餐點照片", type=["jpg", "jpeg", "png"])
 
             if img_file is not None and st.button("✨ 開始 AI 掃描辨識", type="primary", use_container_width=True):
                 with st.spinner("Gemini 視覺模型辨識中..."):
-                    res = ai_service.analyze_food_image(img_file.getvalue(), api_key)
-                    st.session_state["scan_result"] = res
+                    st.session_state["scan_result"] = ai_service.analyze_food_image(img_file.getvalue(), api_key)
 
             scan_res = st.session_state.get("scan_result")
             if scan_res:
@@ -666,7 +685,6 @@ def render_diet_fasting_module(api_key: str = "") -> None:
                 with st.spinner("AI 查詢營養成分中..."):
                     st.session_state["searched_food"] = ai_service.search_food_nutrition(query.strip(), api_key)
 
-            # 台灣常用快速按鈕
             st.caption("快速搜尋常用減脂食物：")
             tag_cols = st.columns(4)
             for idx, tag in enumerate(analytics.QUICK_FOOD_TAGS):
@@ -697,7 +715,7 @@ def render_diet_fasting_module(api_key: str = "") -> None:
             if cart:
                 with st.container(border=True):
                     st.markdown(f"**🛒 待儲存組合 ({len(cart)} 項 · 共 {round(sum(i['calories'] for i in cart))} kcal)**")
-                    for idx, ci in enumerate(cart):
+                    for ci in cart:
                         st.write(f"- {ci['name']} ({ci['weight_g']}g) — {ci['calories']} kcal · P{ci['protein_g']}/C{ci['carbs_g']}/F{ci['fat_g']}")
                     cc1, cc2 = st.columns(2)
                     if cc1.button("清空組合", use_container_width=True):
@@ -711,16 +729,15 @@ def render_diet_fasting_module(api_key: str = "") -> None:
 
         # 模式 3：手動克數輸入
         else:
-            with st.container(border=True):
-                manual_default = {"name": "自訂減脂餐", "weight_g": 150, "protein_g": 25.0, "carbs_g": 20.0, "fat_g": 6.0, "calories": 234}
-                edited_manual = _render_editable_food_card(manual_default, "manual_food")
-                if st.button(f"💾 儲存手動餐點至「{meal_type}」", type="primary", use_container_width=True):
-                    database.add_meal(date_str, meal_type, meal_time, [edited_manual], "手動精準克數紀錄")
-                    st.success("已儲存手動餐點！")
-                    st.rerun()
+            manual_default = {"name": "自訂減脂餐", "weight_g": 150, "protein_g": 25.0, "carbs_g": 20.0, "fat_g": 6.0, "calories": 234}
+            edited_manual = _render_editable_food_card(manual_default, "manual_food")
+            if st.button(f"💾 儲存手動餐點至「{meal_type}」", type="primary", use_container_width=True):
+                database.add_meal(date_str, meal_type, meal_time, [edited_manual], "手動精準克數紀錄")
+                st.success("已儲存手動餐點！")
+                st.rerun()
 
-    # 右側：當日飲食清單 + 編輯 / AI 自然語言微調
-    with col_list:
+    # 下方：當日飲食紀錄卡片清單
+    with st.container(border=True):
         st.markdown(f"#### 📋 {date_str} 飲食紀錄 ({len(day_meals)} 餐)")
         if not day_meals:
             st.info("今日尚未記錄任何餐點。")
@@ -738,13 +755,9 @@ def render_diet_fasting_module(api_key: str = "") -> None:
                 if m.get("advice"):
                     st.caption(f"💡 {m['advice']}")
 
-                # 展開即可手動改克數、AI 搜尋加點、AI 自然語言微調
                 with st.expander("🪄 編輯克數 / AI 自然語言微調 / AI 加點"):
-                    ai_cmd = st.text_input(
-                        "AI 自然語言調整指令（例：地瓜只吃一半，多加一顆茶葉蛋）",
-                        key=f"ai_adj_in_{m['id']}",
-                    )
-                    if st.button("✨ 套用 AI 自然語言調整", key=f"ai_adj_btn_{m['id']}") and ai_cmd.strip():
+                    ai_cmd = st.text_input("AI 自然語言調整指令（例：地瓜只吃一半，多加一顆茶葉蛋）", key=f"ai_adj_in_{m['id']}")
+                    if st.button("✨ 套用 AI 調整", key=f"ai_adj_btn_{m['id']}") and ai_cmd.strip():
                         with st.spinner("AI 重算餐點中..."):
                             adj = ai_service.adjust_meal_with_ai(m["items"], ai_cmd.strip(), api_key)
                             database.update_meal(m["id"], m["meal_type"], m["meal_time"], adj["items"], adj.get("advice", m["advice"]))
@@ -760,9 +773,7 @@ def render_diet_fasting_module(api_key: str = "") -> None:
                             st.rerun()
 
                     st.markdown("**手動精細微調克數與營養素：**")
-                    mod_items = []
-                    for i_idx, it in enumerate(m.get("items", [])):
-                        mod_items.append(_render_editable_food_card(it, f"ed_{m['id']}_{i_idx}"))
+                    mod_items = [_render_editable_food_card(it, f"ed_{m['id']}_{i_idx}") for i_idx, it in enumerate(m.get("items", []))]
                     if st.button("💾 儲存克數修改", key=f"save_ed_{m['id']}", type="primary"):
                         database.update_meal(m["id"], m["meal_type"], m["meal_time"], mod_items, m["advice"])
                         st.success("已儲存修改！")
