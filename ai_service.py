@@ -2,7 +2,8 @@
 ai_service.py
 所有 AI 功能（食物拍照辨識、食物營養搜尋、自然語言餐點調整、睡眠截圖解析、每日深度洞察）
 全部封裝於此，只有在使用者點擊對應按鈕時才會被呼叫。
-未填寫 API Key 或離線時自動啟用台灣減脂食物備援估算，不中斷操作。
+- 優先採用最新 Gemini 4 系列主力模型 gemini-4-hydrogen，並具備多模型與 ListModels 自動備援。
+- 統一透過 x-goog-api-key 標頭傳送（完整相容 AQ. 與 AIzaSy... 金鑰），絕不將金鑰寫入 URL 或錯誤訊息。
 """
 
 import base64
@@ -10,6 +11,7 @@ import io
 import json
 import os
 import re
+from datetime import datetime
 from typing import Any, Dict, List
 
 import requests
@@ -17,10 +19,97 @@ from PIL import Image
 
 from analytics import build_local_daily_insight
 
-GEMINI_MODEL = "gemini-2.5-flash"
+# 優先使用最新 Gemini 4 通用多模態模型，若帳號方案有異則依序自動降級嘗試
+CANDIDATE_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+]
+
+# 快取已驗證成功的 (端點類型, 模型名稱)，減少重複探測耗時
+_CACHED_ROUTE: Dict[str, Any] = {}
+
+
+def _resolve_api_key(api_key: str = "") -> str:
+    """依序讀取：執行期暫填 -> Streamlit Secrets -> 系統環境變數。"""
+    secret_key = ""
+    try:
+        import streamlit as st
+
+        if "GEMINI_API_KEY" in st.secrets:
+            secret_key = str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    return (api_key or secret_key or os.getenv("GEMINI_API_KEY", "")).strip()
+
+
+def _sanitize_error(msg: str, key: str = "") -> str:
+    """強制遮蔽所有可能出現在錯誤訊息中的 API Key，避免外洩。"""
+    cleaned = re.sub(r"([?&]key=)[^&\s\"')]+", r"\1***", str(msg))
+    cleaned = re.sub(r"\b(AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})", "***", cleaned)
+    if key and len(key) > 6:
+        cleaned = cleaned.replace(key, "***")
+    return cleaned
+
+
+def _extract_google_error(resp: requests.Response, key: str) -> str:
+    try:
+        err = resp.json().get("error", {})
+        code = err.get("code", resp.status_code)
+        msg = err.get("message", resp.text[:160])
+        return _sanitize_error(f"HTTP {code}: {msg}", key)
+    except Exception:
+        return _sanitize_error(f"HTTP {resp.status_code}: {resp.text[:160]}", key)
+
+
+def _build_endpoint(provider: str, model: str) -> str:
+    if provider == "vertex_express":
+        return f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent"
+    return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+
+def _discover_available_models(key: str) -> List[str]:
+    """當預設清單皆回傳 404 時，主動向 Gemini API 查詢該帳號當下可用的最新模型。"""
+    try:
+        resp = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": key},
+            timeout=10,
+        )
+        if not resp.ok:
+            return []
+        models = resp.json().get("models", [])
+        usable = []
+        for m in models:
+            methods = m.get("supportedGenerationMethods", [])
+            name = str(m.get("name", "")).replace("models/", "")
+            if (
+                "generateContent" in methods
+                and "gemini" in name
+                and "tts" not in name
+                and "embedding" not in name
+                and "image" not in name
+            ):
+                usable.append(name)
+
+        def _rank(m_name: str):
+            if "gemini-4-hydrogen" in m_name:
+                return (0, m_name)
+            if "gemini-4" in m_name:
+                return (1, m_name)
+            if "flash" in m_name:
+                return (2, m_name)
+            return (3, m_name)
+
+        usable.sort(key=_rank)
+        return usable[:6]
+    except Exception:
+        return []
 
 
 def _compress_image_to_b64(img_bytes: bytes, max_width: int = 800) -> str:
+    """將手機高解析度照片壓縮為輕量 JPEG Base64，加快上傳與辨識速度。"""
     img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
     if img.width > max_width:
         ratio = max_width / float(img.width)
@@ -30,82 +119,175 @@ def _compress_image_to_b64(img_bytes: bytes, max_width: int = 800) -> str:
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
-def _call_gemini_json(parts: List[Dict[str, Any]], api_key: str) -> Dict[str, Any]:
-    secret_key = ""
+def _extract_json_from_response(data: Dict[str, Any]) -> Dict[str, Any]:
+    """安全解析 Gemini 4 / Gemini 3 回應（自動略過 Gemini 4 內建的 thought 思考區塊）。"""
+    resp_parts = data["candidates"][0]["content"]["parts"]
+    text_parts = [p.get("text", "") for p in resp_parts if p.get("text") and not p.get("thought")]
+    text = "".join(text_parts) if text_parts else str(resp_parts[-1].get("text", ""))
+    cleaned = re.sub(r"```json\s*|```\s*", "", text, flags=re.IGNORECASE).strip()
     try:
-        import streamlit as st
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
 
-        if "GEMINI_API_KEY" in st.secrets:
-            secret_key = str(st.secrets["GEMINI_API_KEY"]).strip()
-    except Exception:
-        pass
-    key = (api_key or secret_key or os.getenv("GEMINI_API_KEY", "")).strip()
+
+def _call_gemini_json(parts: List[Dict[str, Any]], api_key: str) -> Dict[str, Any]:
+    key = _resolve_api_key(api_key)
     if not key:
-        raise ValueError("未設定 GEMINI_API_KEY")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={key}"
+        raise ValueError("尚未設定 GEMINI_API_KEY")
+
+    # 統一使用 x-goog-api-key 標頭傳遞金鑰，絕不放進 URL 參數
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": key,
+    }
     payload = {
-        "contents": [{"parts": parts}],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    resp = requests.post(url, json=payload, timeout=35)
-    resp.raise_for_status()
-    data = resp.json()
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
-    cleaned = re.sub(r"```json\s*|```\s*", "", text, flags=re.IGNORECASE).strip()
-    return json.loads(cleaned)
 
+    # Google AI Studio 發放的 AQ. 與 AIzaSy... 金鑰皆優先走原生 Gemini API；
+    # 若為 Vertex AI Express 發放的 AQ. 金鑰再自動嘗試 aiplatform 端點
+    providers = ["ai_studio", "vertex_express"] if key.startswith("AQ.") else ["ai_studio"]
+    routes = []
+    cached_sig = key[:8]
+    if _CACHED_ROUTE.get("sig") == cached_sig:
+        routes.append((_CACHED_ROUTE["provider"], _CACHED_ROUTE["model"]))
+
+    for prov in providers:
+        for model in CANDIDATE_MODELS:
+            if (prov, model) not in routes:
+                routes.append((prov, model))
+
+    last_err = "無法連線至 Gemini 服務"
+    saw_404 = False
+
+    def _try_routes(route_list: List[Any]) -> Any:
+        nonlocal last_err, saw_404
+        for prov, model in route_list:
+            url = _build_endpoint(prov, model)
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=40)
+                if resp.ok:
+                    parsed = _extract_json_from_response(resp.json())
+                    _CACHED_ROUTE.update({"sig": cached_sig, "provider": prov, "model": model})
+                    return parsed
+                last_err = _extract_google_error(resp, key)
+                if resp.status_code == 404:
+                    saw_404 = True
+                    continue
+                if resp.status_code in (400, 401, 403):
+                    continue
+                if resp.status_code == 429:
+                    raise RuntimeError(f"API 請求頻率或額度暫達上限 ({last_err})")
+            except RuntimeError:
+                raise
+            except Exception as e:
+                last_err = _sanitize_error(str(e), key)
+        return None
+
+    result = _try_routes(routes)
+    if result is not None:
+        return result
+
+    # 若預設模型全部 404，自動呼叫 ListModels 探索該帳號當下可用模型
+    if saw_404:
+        discovered = _discover_available_models(key)
+        extra_routes = [("ai_studio", m) for m in discovered if ("ai_studio", m) not in routes]
+        if extra_routes:
+            result = _try_routes(extra_routes)
+            if result is not None:
+                return result
+
+    raise RuntimeError(last_err)
+
+
+def test_gemini_connection(api_key: str = "") -> Dict[str, Any]:
+    """供「⚙️ 設定」頁一鍵檢測 API Key、端點與 Gemini 4 模型連線狀態。"""
+    key = _resolve_api_key(api_key)
+    if not key:
+        return {"ok": False, "message": "尚未設定 GEMINI_API_KEY。"}
+    _CACHED_ROUTE.clear()
+    try:
+        res = _call_gemini_json([{"text": '請回傳 JSON：{"status":"ok"}'}], key)
+        prov_label = "Vertex AI Express" if _CACHED_ROUTE.get("provider") == "vertex_express" else "Google AI Studio"
+        model_label = _CACHED_ROUTE.get("model", "gemini-4-hydrogen")
+        return {
+            "ok": True,
+            "message": f"連線成功！目前使用 {prov_label} · 模型 `{model_label}`（回應：{res.get('status', 'ok')}）",
+        }
+    except Exception as e:
+        return {"ok": False, "message": _sanitize_error(str(e), key)}
+
+
+# ============================================================================
+# 離線/異常備援：台灣常見減脂食物估算
+# ============================================================================
 
 def local_food_fallback(query: str) -> Dict[str, Any]:
-    q = query.lower()
+    q = str(query or "").lower()
     if "雞胸" in q:
-        return {"name": query, "weight_g": 110, "calories": 135, "protein_g": 25.0, "carbs_g": 2.0, "fat_g": 2.5, "advice": "高蛋白低脂，減脂首選！"}
+        return {"name": query, "weight_g": 110, "calories": 135, "protein_g": 25.0, "carbs_g": 2.0, "fat_g": 2.5, "advice": "高蛋白低脂，減脂期非常理想的主菜！"}
     if "蛋" in q:
-        return {"name": query, "weight_g": 110, "calories": 155, "protein_g": 13.0, "carbs_g": 1.5, "fat_g": 10.5, "advice": "優質完整蛋白質來源。"}
+        return {"name": query, "weight_g": 110, "calories": 155, "protein_g": 13.0, "carbs_g": 1.5, "fat_g": 10.5, "advice": "優質完整蛋白質與卵磷脂來源。"}
     if "地瓜" in q:
         return {"name": query, "weight_g": 150, "calories": 185, "protein_g": 2.5, "carbs_g": 43.0, "fat_g": 0.4, "advice": "富含膳食纖維的低 GI 複合碳水。"}
     if "豆漿" in q:
-        return {"name": query, "weight_g": 450, "calories": 175, "protein_g": 16.5, "carbs_g": 10.0, "fat_g": 7.5, "advice": "植物性高纖蛋白，無糖最佳。"}
+        return {"name": query, "weight_g": 450, "calories": 175, "protein_g": 16.5, "carbs_g": 10.0, "fat_g": 7.5, "advice": "植物性蛋白補給，無糖最推薦。"}
     if "飯" in q:
-        return {"name": query, "weight_g": 100, "calories": 183, "protein_g": 3.1, "carbs_g": 41.0, "fat_g": 0.3, "advice": "建議搭配蛋白質與蔬菜穩定血糖。"}
+        return {"name": query, "weight_g": 100, "calories": 183, "protein_g": 3.1, "carbs_g": 41.0, "fat_g": 0.3, "advice": "建議搭配足量蔬菜與蛋白質平穩血糖。"}
     if "乳清" in q:
-        return {"name": query, "weight_g": 30, "calories": 120, "protein_g": 24.0, "carbs_g": 3.0, "fat_g": 1.5, "advice": "運動後快速吸收蛋白質。"}
+        return {"name": query, "weight_g": 30, "calories": 120, "protein_g": 24.0, "carbs_g": 3.0, "fat_g": 1.5, "advice": "運動後快速補充蛋白質的好幫手。"}
     if "便當" in q or "雞腿" in q:
-        return {"name": query, "weight_g": 420, "calories": 640, "protein_g": 34.0, "carbs_g": 72.0, "fat_g": 23.0, "advice": "去皮並減半白飯可省下約 200 kcal。"}
-    if "青菜" in q or "花椰" in q or "蔬菜" in q:
-        return {"name": query, "weight_g": 150, "calories": 45, "protein_g": 2.5, "carbs_g": 6.0, "fat_g": 1.5, "advice": "低熱量高飽足感纖維來源。"}
-    if "鮭魚" in q or "壽司" in q:
-        return {"name": query, "weight_g": 140, "calories": 250, "protein_g": 15.0, "carbs_g": 32.0, "fat_g": 6.5, "advice": "富含 Omega-3 健康脂肪。"}
-    return {"name": query, "weight_g": 150, "calories": 220, "protein_g": 14.0, "carbs_g": 24.0, "fat_g": 7.0, "advice": "（離線估算模式）可於下方手動微調實際克數。"}
+        return {"name": query, "weight_g": 420, "calories": 640, "protein_g": 34.0, "carbs_g": 72.0, "fat_g": 23.0, "advice": "去皮並白飯減半可少攝取約 200 kcal。"}
+    if "菜" in q or "花椰" in q:
+        return {"name": query, "weight_g": 150, "calories": 45, "protein_g": 2.5, "carbs_g": 6.0, "fat_g": 1.5, "advice": "低熱量高纖維，增加飽足感必備。"}
+    if "壽司" in q or "鮭魚" in q:
+        return {"name": query, "weight_g": 160, "calories": 265, "protein_g": 15.0, "carbs_g": 34.0, "fat_g": 7.5, "advice": "富含 Omega-3 優質脂肪，注意醋飯份量。"}
+    return {"name": query or "自訂食物", "weight_g": 150, "calories": 220, "protein_g": 14.0, "carbs_g": 24.0, "fat_g": 7.0, "advice": "已提供標準估算，可直接於下方微調實際克數。"}
 
+
+# ============================================================================
+# 5 大按需 AI 業務功能
+# ============================================================================
 
 def analyze_food_image(img_bytes: bytes, api_key: str = "") -> Dict[str, Any]:
+    """拍照或相簿照片辨識餐點內容與三大營養素。"""
     try:
-        b64 = _compress_image_to_b64(img_bytes, max_width=720)
-        prompt = """你是台灣專業減脂營養師。請分析這張餐點照片，辨識每一道食物與估算重量，回傳繁體中文嚴格 JSON：
+        b64 = _compress_image_to_b64(img_bytes, 768)
+        prompt = """你是台灣專業減脂營養師。請分析這張餐點照片，辨識每一道食物與台灣常見份量，回傳繁體中文嚴格 JSON：
 {
   "items": [
     {"name": "食物名稱", "weight_g": 120, "calories": 180, "protein_g": 24.0, "carbs_g": 5.0, "fat_g": 6.0}
   ],
-  "advice": "一句減脂建議"
+  "advice": "一句針對減脂的實用建議"
 }"""
-        return _call_gemini_json(
+        res = _call_gemini_json(
             [{"text": prompt}, {"inlineData": {"mimeType": "image/jpeg", "data": b64}}],
             api_key,
         )
+        if not res.get("items"):
+            raise ValueError("AI 未辨識到餐點項目")
+        return res
     except Exception as e:
+        err_msg = _sanitize_error(str(e), _resolve_api_key(api_key))
         return {
             "items": [
                 {"name": "香煎雞胸肉 (範例估算)", "weight_g": 140, "calories": 215, "protein_g": 32.0, "carbs_g": 2.0, "fat_g": 8.0},
                 {"name": "五穀飯", "weight_g": 120, "calories": 195, "protein_g": 4.5, "carbs_g": 41.0, "fat_g": 1.2},
                 {"name": "水煮時蔬", "weight_g": 150, "calories": 55, "protein_g": 3.5, "carbs_g": 8.0, "fat_g": 1.0},
             ],
-            "advice": f"目前為離線備援估算（{e}），於側邊欄輸入 Gemini API Key 即可啟用真實視覺掃描。",
+            "advice": f"目前為離線備援估算（{err_msg}），請至底部「⚙️ 設定」點擊「測試 Gemini AI 連線」確認金鑰狀態。",
         }
 
 
 def search_food_nutrition(query: str, api_key: str = "") -> Dict[str, Any]:
+    """AI 搜尋單一食物或台灣超商／外食餐點的營養成分。"""
     try:
-        prompt = f"""你是台灣專業營養師。請查詢台灣常見份量「{query}」的營養成分，回傳繁體中文嚴格 JSON：
+        prompt = f"""你是台灣專業營養師。請查詢台灣常見份量「{query}」的熱量與三大營養素，以繁體中文回傳嚴格 JSON：
 {{
   "name": "標準化食物名稱",
   "weight_g": 100,
@@ -116,11 +298,14 @@ def search_food_nutrition(query: str, api_key: str = "") -> Dict[str, Any]:
   "advice": "一句減脂評語"
 }}"""
         return _call_gemini_json([{"text": prompt}], api_key)
-    except Exception:
-        return local_food_fallback(query)
+    except Exception as e:
+        fb = local_food_fallback(query)
+        fb["advice"] = f"（離線估算：{_sanitize_error(str(e), _resolve_api_key(api_key))}）{fb['advice']}"
+        return fb
 
 
 def adjust_meal_with_ai(current_items: List[Dict[str, Any]], instruction: str, api_key: str = "") -> Dict[str, Any]:
+    """透過自然語言指令微調一整餐（例如：白飯只吃一半、多加一顆茶葉蛋）。"""
     try:
         prompt = f"""你是台灣專業減脂營養師。目前餐點清單 JSON：
 {json.dumps(current_items, ensure_ascii=False)}
@@ -157,6 +342,7 @@ def adjust_meal_with_ai(current_items: List[Dict[str, Any]], instruction: str, a
 
 
 def analyze_sleep_screenshots(images_bytes: List[bytes], api_key: str = "") -> Dict[str, Any]:
+    """解析 1～3 張小米運動健康（Redmi Watch 4）睡眠紀錄截圖並合併欄位。"""
     try:
         parts: List[Dict[str, Any]] = [
             {
@@ -193,28 +379,28 @@ def analyze_sleep_screenshots(images_bytes: List[bytes], api_key: str = "") -> D
         return _call_gemini_json(parts, api_key)
     except Exception:
         return {
-            "date": "2026-12-01",
+            "date": datetime.now().strftime("%Y-%m-%d"),
             "source": "Redmi Watch 4",
             "score": 84,
-            "total_hours": 11,
-            "total_minutes": 6,
-            "bed_time": "23:42",
-            "efficiency": 100,
-            "regularity": "早 57 分",
-            "avg_bed_time": "00:39",
+            "total_hours": 7,
+            "total_minutes": 45,
+            "bed_time": "23:40",
+            "efficiency": 96,
+            "regularity": "早 15 分",
+            "avg_bed_time": "23:55",
             "awake_count": 0,
             "awake_minutes": 0,
-            "rem_pct": 28,
-            "rem_hours": 3,
-            "rem_minutes": 3,
-            "light_pct": 40,
-            "light_hours": 4,
-            "light_minutes": 30,
-            "deep_pct": 32,
-            "deep_hours": 3,
-            "deep_minutes": 33,
-            "avg_hr": 62,
-            "avg_spo2": 96,
+            "rem_pct": 24,
+            "rem_hours": 1,
+            "rem_minutes": 52,
+            "light_pct": 46,
+            "light_hours": 3,
+            "light_minutes": 33,
+            "deep_pct": 30,
+            "deep_hours": 2,
+            "deep_minutes": 20,
+            "avg_hr": 60,
+            "avg_spo2": 97,
             "breathing_score": 95,
         }
 
@@ -225,6 +411,7 @@ def generate_daily_insight(
     date_str: str,
     api_key: str = "",
 ) -> Dict[str, Any]:
+    """針對當日所有餐點進行臨床營養師級的每日深度洞察分析。"""
     baseline = build_local_daily_insight(day_meals, goals, date_str)
     if not day_meals:
         return baseline
