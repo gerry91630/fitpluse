@@ -1,0 +1,769 @@
+"""
+views_activity_diet.py
+獨立封裝兩個高互動模組（皆按需點選按鈕才執行）：
+1. render_workouts_module()：籃球/羽球/匹克球/跑步紀錄 + 小米手錶 GPX/TCX/CSV 與 JSON 增量去重同步（已移除 .fit 需求）
+2. render_diet_fasting_module()：
+   - 直接相機拍照記錄（按鈕開啟相機）與相簿上傳
+   - AI 搜尋食物營養成分 + 手動微調克數與三大營養素
+   - 編輯既有餐點（手動微調 / AI 搜尋加點 / AI 自然語言微調）
+   - AI 每日洞察分析（五維雷達、9大健康專題、三餐分配、六大類多樣性、24小時進食間隔、風險評估、17礦物質、13維生素）
+   - 間歇性禁食計時與和弦鬧鐘（前端輕量倒數，不消耗後端運算）
+"""
+
+import json
+import time
+from datetime import datetime, timedelta
+from typing import Any, Dict, List
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+import streamlit.components.v1 as components
+
+import ai_service
+import analytics
+import database
+
+
+# ============================================================================
+# 模組 3：運動紀錄與小米手錶增量同步（無 .fit 檔需求）
+# ============================================================================
+
+def render_workouts_module() -> None:
+    st.subheader("🏀 運動紀錄與小米手錶增量同步")
+    st.caption("支援籃球、羽球、匹克球、跑步等 MET 估算；提供 GPX/TCX/CSV 與手機捷徑 JSON 增量去重同步（已同步過直接跳過）。")
+
+    body_records = database.fetch_body_metrics()
+    latest_weight = next((float(r["weight"]) for r in body_records if r["weight"]), 75.0)
+    workouts = database.fetch_workouts()
+
+    # 小米手錶同步中心（可折疊，點選才執行）
+    with st.expander("⌚ 小米手錶 (Redmi Watch 4) 同步與藍牙心率教學", expanded=True):
+        sync_tab1, sync_tab2, sync_tab3 = st.tabs(
+            ["📂 GPX / TCX / CSV 增量匯入", "📱 手機全數據一鍵增量同步 (JSON)", "📘 藍牙心率與手錶同步教學"]
+        )
+
+        with sync_tab1:
+            st.caption("可一次多選多個檔案，系統會自動比對 sync_key，只寫入尚未同步的新運動紀錄。")
+            files = st.file_uploader(
+                "上傳小米手錶匯出檔（支援 .gpx / .tcx / .csv）",
+                type=["gpx", "tcx", "csv"],
+                accept_multiple_files=True,
+                key="watch_file_uploader",
+            )
+            if st.button("⚡ 執行檔案增量去重同步", disabled=not files, type="primary"):
+                parsed_list = []
+                errors = []
+                for f in files:
+                    ext = f.name.split(".")[-1].lower()
+                    text = f.getvalue().decode("utf-8", errors="ignore")
+                    try:
+                        if ext == "gpx":
+                            parsed_list.append(analytics.parse_gpx(text, latest_weight))
+                        elif ext == "tcx":
+                            parsed_list.append(analytics.parse_tcx(text, latest_weight))
+                        elif ext == "csv":
+                            parsed_list.extend(analytics.parse_csv_workouts(text, latest_weight))
+                    except Exception as e:
+                        errors.append(f"{f.name}: {e}")
+                if parsed_list:
+                    report = database.run_incremental_sync({"workouts": parsed_list})
+                    st.success(
+                        f"增量同步完成 ({report['time']})：掃描 {report['scanned']} 筆 ➔ 新增 {report['added']} 筆 / 跳過重複 {report['skipped']} 筆！"
+                    )
+                if errors:
+                    st.error("部分檔案解析失敗：" + "；".join(errors))
+                if parsed_list:
+                    st.rerun()
+
+        with sync_tab2:
+            st.caption("將手機「iOS 捷徑（讀取 Apple 健康 ← 小米運動健康）」產生的 JSON 貼入，一次增量同步運動＋睡眠＋晨間心率。")
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            sample_bundle = {
+                "workouts": [
+                    {
+                        "date": today_str,
+                        "start_timestamp": 1796112000,
+                        "type": "匹克球",
+                        "sub_type": "競技比賽",
+                        "duration": 50,
+                        "distance": None,
+                        "avg_hr": 138,
+                        "calories": 410,
+                        "source": "Redmi Watch 4 增量同步",
+                        "note": "透過手機健康捷徑同步",
+                    }
+                ],
+                "sleep_logs": [],
+                "morning_hrs": [{"date": today_str, "morning_hr": 60, "note": "Redmi Watch 4 晨間靜息心率"}],
+            }
+            bundle_str = st.text_area(
+                "貼上 JSON 同步包",
+                height=130,
+                placeholder=json.dumps(sample_bundle, ensure_ascii=False, indent=2),
+            )
+            bc1, bc2 = st.columns(2)
+            if bc1.button("⚡ 執行貼上 JSON 增量同步", use_container_width=True, type="primary"):
+                try:
+                    parsed_bundle = json.loads(bundle_str)
+                    rep = database.run_incremental_sync(parsed_bundle)
+                    st.success(f"同步完成：掃描 {rep['scanned']} 筆 ➔ 新增 {rep['added']} 筆 / 已同步跳過 {rep['skipped']} 筆")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"JSON 格式錯誤：{e}")
+            if bc2.button("🧪 測試手錶全數據增量同步（重複點擊會自動跳過）", use_container_width=True):
+                rep = database.run_incremental_sync(sample_bundle)
+                st.info(f"測試結果 ({rep['time']})：掃描 {rep['scanned']} 筆 ➔ 新增 {rep['added']} 筆 / 跳過重複 {rep['skipped']} 筆")
+                if rep["added"] > 0:
+                    st.rerun()
+
+        with sync_tab3:
+            st.markdown(
+                """
+                **Redmi Watch 4 / 小米手錶與手機連線方式：**
+                1. **最省力同步（iPhone / Android）**：在「小米運動健康 App」開啟同步至 **Apple 健康**（iOS）或 **Health Connect**（Android），再用 iOS 捷徑將當日尚未同步的運動、睡眠、晨間心率打包成 JSON，貼到左側「一鍵增量同步」，已同步紀錄會自動跳過。
+                2. **匯出軌跡檔（GPX / TCX / CSV）**：於小米運動健康綁定 Strava 後，從 Strava 下載 `.gpx` 或 `.tcx` 多選上傳即可增量匯入。
+                3. **藍牙心率廣播設定**：在 Redmi Watch 4 進入 `設定 → 心率 → 開啟心率廣播`（或在運動中開啟心率共享），即可供支援標準 BLE 心率服務 (`0x180D`) 的裝置讀取即時心率。
+                """
+            )
+
+    # 左側新增運動表單 / 右側歷史紀錄
+    col_l, col_r = st.columns([5, 7], gap="large")
+    with col_l:
+        st.markdown("#### ➕ 新增運動紀錄")
+        sport_type = st.selectbox(
+            "運動項目",
+            list(analytics.SPORT_CATALOG.keys()),
+            format_func=lambda k: f"{analytics.SPORT_CATALOG[k]['icon']} {k}",
+        )
+        sub_options = analytics.SPORT_CATALOG[sport_type]["sub_types"]
+        sub_label = st.selectbox("強度 / 類型", [s[0] for s in sub_options])
+        met_val = next(s[1] for s in sub_options if s[0] == sub_label)
+
+        with st.form("workout_add_form", clear_on_submit=True):
+            w_date = st.date_input("日期", value=datetime.now().date())
+            c1, c2 = st.columns(2)
+            duration = c1.number_input("運動時長 (分鐘)", min_value=1, max_value=600, value=60, step=5)
+            est_cal = analytics.calc_met_calories(met_val, latest_weight, duration)
+            cal_input = c2.number_input(f"消耗熱量 (0=自動估算約 {est_cal} kcal)", min_value=0, max_value=5000, value=0)
+            c3, c4 = st.columns(2)
+            dist_val = c3.number_input("距離 (km，0 表不填)", min_value=0.0, max_value=200.0, value=0.0, step=0.1)
+            hr_val = c4.number_input("平均心率 (bpm，0 表不填)", min_value=0, max_value=230, value=0, step=1)
+            note = st.text_input("備註（選填）", placeholder="例：全場五對五、河濱慢跑")
+
+            if st.form_submit_button("💾 儲存運動紀錄", use_container_width=True, type="primary"):
+                final_cal = cal_input if cal_input > 0 else analytics.calc_met_calories(met_val, latest_weight, duration)
+                database.add_workout(
+                    {
+                        "date": w_date.strftime("%Y-%m-%d"),
+                        "start_timestamp": int(time.time()),
+                        "type": sport_type,
+                        "sub_type": sub_label,
+                        "duration": duration,
+                        "distance": dist_val if dist_val > 0 else None,
+                        "avg_hr": hr_val if hr_val > 0 else None,
+                        "calories": final_cal,
+                        "source": "手動紀錄",
+                        "note": note.strip(),
+                    }
+                )
+                st.success(f"已新增 {sport_type} ({final_cal} kcal)！")
+                st.rerun()
+
+    with col_r:
+        st.markdown(f"#### 📋 運動紀錄時間軸 ({len(workouts)} 筆)")
+        if workouts:
+            df = pd.DataFrame(workouts)[["id", "date", "type", "sub_type", "duration", "distance", "avg_hr", "calories", "source", "note"]]
+            df.columns = ["ID", "日期", "項目", "類型", "分鐘", "距離(km)", "心率", "消耗(kcal)", "來源", "備註"]
+            st.dataframe(df, use_container_width=True, hide_index=True)
+
+            dc1, dc2 = st.columns([3, 1])
+            del_id = dc1.selectbox(
+                "選擇要刪除的運動紀錄",
+                options=[w["id"] for w in workouts],
+                format_func=lambda wid: next(f"#{w['id']} {w['date']} {w['type']} ({w['calories']} kcal)" for w in workouts if w["id"] == wid),
+            )
+            if dc2.button("🗑️ 刪除", key="del_wk_btn", use_container_width=True):
+                database.delete_workout(del_id)
+                st.rerun()
+        else:
+            st.info("尚無運動紀錄。")
+
+
+# ============================================================================
+# 輔助元件：可手動微調克數與三大營養素的食物編輯器
+# ============================================================================
+
+def _render_editable_food_card(item: Dict[str, Any], key_prefix: str) -> Dict[str, Any]:
+    """提供克數與蛋白質/碳水/脂肪手動調整，並支援按克數比例縮放與 4/4/9 自動算熱量。"""
+    st.markdown(f"**編輯食材：{item.get('name', '未命名')}**")
+    c_top1, c_top2, c_top3 = st.columns([3, 2, 2])
+    name = c_top1.text_input("食物名稱", value=str(item.get("name", "")), key=f"{key_prefix}_name")
+    auto_scale = c_top2.checkbox("改克數自動縮放", value=True, key=f"{key_prefix}_scale")
+    auto_kcal = c_top3.checkbox("自動換算熱量(4/4/9)", value=True, key=f"{key_prefix}_akcal")
+
+    orig_w = max(1.0, float(item.get("weight_g") or 100))
+    c1, c2, c3, c4, c5 = st.columns(5)
+    new_w = c1.number_input("重量 (g)", min_value=1, max_value=5000, value=int(orig_w), step=10, key=f"{key_prefix}_w")
+
+    ratio = (new_w / orig_w) if (auto_scale and new_w != int(orig_w)) else 1.0
+    p_default = round(float(item.get("protein_g") or 0) * ratio, 1)
+    c_default = round(float(item.get("carbs_g") or 0) * ratio, 1)
+    f_default = round(float(item.get("fat_g") or 0) * ratio, 1)
+
+    new_p = c2.number_input("蛋白 (g)", min_value=0.0, max_value=500.0, value=p_default, step=0.5, key=f"{key_prefix}_p")
+    new_c = c3.number_input("碳水 (g)", min_value=0.0, max_value=500.0, value=c_default, step=0.5, key=f"{key_prefix}_c")
+    new_f = c4.number_input("脂肪 (g)", min_value=0.0, max_value=300.0, value=f_default, step=0.5, key=f"{key_prefix}_f")
+
+    calc_cal = round(new_p * 4 + new_c * 4 + new_f * 9)
+    cal_default = calc_cal if auto_kcal else round(float(item.get("calories") or calc_cal) * ratio)
+    new_cal = c5.number_input("熱量 (kcal)", min_value=0, max_value=5000, value=int(cal_default), step=5, key=f"{key_prefix}_cal")
+
+    return {
+        "name": name,
+        "weight_g": int(new_w),
+        "protein_g": round(new_p, 1),
+        "carbs_g": round(new_c, 1),
+        "fat_g": round(new_f, 1),
+        "calories": int(new_cal),
+        "advice": item.get("advice", ""),
+    }
+
+
+# ============================================================================
+# 子分頁 B：AI 每日營養深度洞察（完整對應附圖 8 大區塊）
+# ============================================================================
+
+def _render_daily_insight_view(
+    date_str: str,
+    day_meals: List[Dict[str, Any]],
+    goals: Dict[str, Any],
+    api_key: str,
+) -> None:
+    total_cal = round(sum(float(m["calories"]) for m in day_meals))
+    total_p = round(sum(float(m["protein_g"]) for m in day_meals), 1)
+    total_c = round(sum(float(m["carbs_g"]) for m in day_meals), 1)
+    total_f = round(sum(float(m["fat_g"]) for m in day_meals), 1)
+
+    cached = database.get_cached_insight(date_str)
+    if cached and cached["meal_count"] == len(day_meals) and cached["total_cal"] == total_cal:
+        insight = cached["data"]
+    else:
+        insight = analytics.build_local_daily_insight(day_meals, goals, date_str)
+
+    top_l, top_r = st.columns([7, 3])
+    top_l.markdown(f"### 🏆 AI 每日營養洞察 ({date_str})")
+    top_l.caption("已由 Gemini AI 完成深度剖析" if insight.get("is_ai_generated") else "目前為即時基準估算；點擊右側按鈕即可呼叫 Gemini AI 深度分析。")
+    if top_r.button("✨ 生成 / 更新 AI 每日洞察", use_container_width=True, type="primary"):
+        if not day_meals:
+            st.warning("今日尚無餐點紀錄，請先記錄飲食！")
+        else:
+            with st.spinner("Gemini AI 正在進行全營養素與風險深度洞察..."):
+                ai_res = ai_service.generate_daily_insight(day_meals, goals, date_str, api_key)
+                database.save_cached_insight(date_str, len(day_meals), total_cal, ai_res)
+                st.success("AI 每日洞察已更新！")
+                st.rerun()
+
+    # 1. 今日概況 + 五維雷達圖 & 2. 卡路里目標 + 9 大健康專題
+    col1, col2 = st.columns([5, 7], gap="large")
+    with col1:
+        ov = insight["overview"]
+        st.markdown(f"#### 今日概況：{ov['rating']} {ov['emoji']}")
+        st.info(ov["summary"])
+
+        radar_dict = insight["radar"]
+        categories = list(radar_dict.keys())
+        values = list(radar_dict.values())
+        fig_radar = go.Figure(
+            data=go.Scatterpolar(
+                r=values + [values[0]],
+                theta=categories + [categories[0]],
+                fill="toself",
+                fillcolor="rgba(56, 189, 248, 0.30)",
+                line=dict(color="#38BDF8", width=2.5),
+            )
+        )
+        fig_radar.update_layout(
+            polar=dict(radialaxis=dict(visible=True, range=[0, 100], showticklabels=False)),
+            showlegend=False,
+            height=300,
+            margin=dict(l=30, r=30, t=20, b=20),
+            template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+        )
+        st.plotly_chart(fig_radar, use_container_width=True)
+
+    with col2:
+        st.markdown("#### 🔥 卡路里與三大營養素目標")
+        cal_pct = min(100, round((total_cal / max(1, goals["daily_calories"])) * 100))
+        st.progress(cal_pct, text=f"{total_cal} / {goals['daily_calories']} kcal ({cal_pct}%)")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("碳水化合物", f"{total_c}g", f"目標 {goals['carbs_target']}g")
+        m2.metric("蛋白質", f"{total_p}g", f"目標 {goals['protein_target']}g")
+        m3.metric("脂肪", f"{total_f}g", f"目標 {goals['fat_target']}g")
+        st.success(f"💡 **今日建議**：{insight['today_advice']}")
+
+        # 9 大健康專題切換
+        nd = insight["nutrition_detail"]
+        mn = insight["minerals"]
+        vt = insight["vitamins"]
+        health_themes = {
+            "膽固醇": [("膳食纖維", nd["fiber"], 28, "g"), ("膽固醇", nd["cholesterol"], 300, "mg"), ("飽和脂肪", nd["saturated_fat"], 20, "g")],
+            "血糖": [("總糖分", nd["sugar"], 40, "g"), ("膳食纖維", nd["fiber"], 28, "g"), ("碳水化合物", nd["carbs"], goals["carbs_target"], "g")],
+            "心臟健康": [("鉀", mn["potassium_mg"], 3500, "mg"), ("鈉", mn["sodium_mg"], 2300, "mg"), ("飽和脂肪", nd["saturated_fat"], 20, "g")],
+            "血壓": [("鈉", mn["sodium_mg"], 2000, "mg"), ("鉀", mn["potassium_mg"], 3500, "mg"), ("鎂", mn["magnesium_mg"], 380, "mg")],
+            "高蛋白": [("蛋白質", nd["protein"], goals["protein_target"], "g"), ("維生素B6", vt["vitB6_mg"], 1.5, "mg"), ("鋅", mn["zinc_mg"], 12, "mg")],
+            "腸道健康": [("膳食纖維", nd["fiber"], 28, "g"), ("蔬菜多樣性", insight["diversity"]["vegetables"], 3, "種"), ("水果多樣性", insight["diversity"]["fruits"], 2, "種")],
+            "胃部健康": [("鈉", mn["sodium_mg"], 2000, "mg"), ("維生素C", vt["vitC_mg"], 100, "mg"), ("脂肪", nd["fat"], goals["fat_target"], "g")],
+            "免疫健康": [("維生素C", vt["vitC_mg"], 100, "mg"), ("維生素D", vt["vitD_ug"], 15, "μg"), ("鋅", mn["zinc_mg"], 12, "mg")],
+            "健康老化": [("維生素E", vt["vitE_mg"], 12, "mg"), ("硒", mn["selenium_ug"], 55, "μg"), ("鈣", mn["calcium_mg"], 1000, "mg")],
+        }
+        focus = st.radio("健康專題監控", list(health_themes.keys()), horizontal=True, key="health_focus_radio")
+        for lbl, val, tgt, unit in health_themes[focus]:
+            pct = min(100, round((float(val) / max(0.1, float(tgt))) * 100))
+            st.progress(pct, text=f"{lbl}：{val} / {tgt}{unit}")
+
+    # 3. 餐點熱量分配 & 4. 六大類飲食多樣性
+    col3, col4 = st.columns(2, gap="large")
+    with col3:
+        st.markdown("#### 🍽️ 餐點熱量分配（已攝入 vs 目標）")
+        mdf = pd.DataFrame(insight["meals_chart"])
+        fig_m = go.Figure()
+        fig_m.add_trace(go.Bar(name="已攝入", x=mdf["餐別"], y=mdf["已攝入"], marker_color="#3B82F6"))
+        fig_m.add_trace(go.Bar(name="目標", x=mdf["餐別"], y=mdf["目標"], marker_color="rgba(56,189,248,0.35)"))
+        fig_m.update_layout(barmode="group", height=240, margin=dict(l=10, r=10, t=10, b=10), template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig_m, use_container_width=True)
+        st.caption(f"“{insight['meals_comment']}”")
+
+    with col4:
+        st.markdown("#### 🥗 多樣性（六大類食物）")
+        div = insight["diversity"]
+        div_df = pd.DataFrame(
+            {
+                "類別": ["穀物", "蔬菜", "水果", "蛋白質", "乳製品", "健康脂肪"],
+                "項數": [div["grains"], div["vegetables"], div["fruits"], div["protein"], div["dairy"], div["healthyFat"]],
+            }
+        )
+        fig_d = go.Figure(go.Bar(y=div_df["類別"], x=div_df["項數"], orientation="h", marker_color="#22D3EE"))
+        fig_d.update_layout(height=240, margin=dict(l=10, r=10, t=10, b=10), template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", yaxis=dict(autorange="reversed"))
+        st.plotly_chart(fig_d, use_container_width=True)
+        st.caption(f"“{insight['diversity_comment']}”")
+
+    # 5. 24 小時進食間隔 & 6. 風險評估
+    col5, col6 = st.columns(2, gap="large")
+    with col5:
+        st.markdown("#### ⏰ 進食間隔（24 小時時間軸）")
+        eh = set(insight.get("eating_hours", []))
+        timeline_html = "<div style='display:grid;grid-template-columns:repeat(12,1fr);gap:6px;margin:10px 0;'>"
+        for h in range(24):
+            active = h in eh
+            bg = "#8B5CF6" if active else "#1E293B"
+            flag = "🚩" if active else ""
+            timeline_html += f"<div style='text-align:center;'><div style='font-size:11px;height:16px;'>{flag}</div><div style='height:10px;border-radius:6px;background:{bg};'></div><div style='font-size:10px;color:#94A3B8;'>{h:02d}</div></div>"
+        timeline_html += "</div>"
+        st.markdown(timeline_html, unsafe_allow_html=True)
+        st.caption(f"“{insight['interval_comment']}”")
+
+    with col6:
+        st.markdown("#### 🛡️ 飲食風險評估")
+        st.warning(f"“{insight['risk_comment']}”")
+        rk1, rk2, rk3 = st.columns(3)
+        rk1.metric("鈉含量", f"{mn['sodium_mg']} mg")
+        rk2.metric("飽和脂肪", f"{nd['saturated_fat']} g")
+        rk3.metric("膳食纖維", f"{nd['fiber']} g")
+
+    # 7. 完整微營養素明細（礦物質 17 種 + 維生素 13 種）
+    with st.expander("🧬 展開完整營養素明細（宏量、17 種礦物質、13 種維生素）", expanded=False):
+        n1, n2, n3 = st.columns(3)
+        n1.markdown(f"**碳水化合物：{nd['carbs']}g**\n- 糖：{nd['sugar']}g\n- 膳食纖維：{nd['fiber']}g")
+        n2.markdown(f"**蛋白質：{nd['protein']}g**\n- 佔目標：{round((nd['protein']/max(1,goals['protein_target']))*100)}%\n- 熱量貢獻：{round(nd['protein']*4)} kcal")
+        n3.markdown(f"**脂肪：{nd['fat']}g**\n- 飽和脂肪：{nd['saturated_fat']}g\n- 反式脂肪：{nd['trans_fat']}g\n- 膽固醇：{nd['cholesterol']}mg")
+
+        st.markdown("---")
+        mc, vc = st.columns(2)
+        with mc:
+            st.markdown("**礦物質（17 項）**")
+            m_table = [
+                ("鈣", f"{mn['calcium_mg']} mg"), ("磷", f"{mn['phosphorus_mg']} mg"), ("鉀", f"{mn['potassium_mg']} mg"),
+                ("鈉", f"{mn['sodium_mg']} mg"), ("鎂", f"{mn['magnesium_mg']} mg"), ("硫", f"{mn['sulfur_mg']} mg"),
+                ("氯化物", f"{mn['chloride_mg']} mg"), ("鐵", f"{mn['iron_mg']} mg"), ("鋅", f"{mn['zinc_mg']} mg"),
+                ("銅", f"{mn['copper_mg']} mg"), ("錳", f"{mn['manganese_mg']} mg"), ("碘", f"{mn['iodine_ug']} μg"),
+                ("鈷", f"{mn['cobalt_ug']} μg"), ("鉬", f"{mn['molybdenum_ug']} μg"), ("硒", f"{mn['selenium_ug']} μg"),
+                ("氟化物", f"{mn['fluoride_ug']} μg"), ("鉻", f"{mn['chromium_ug']} μg"),
+            ]
+            st.dataframe(pd.DataFrame(m_table, columns=["礦物質", "估算攝取量"]), use_container_width=True, hide_index=True)
+        with vc:
+            st.markdown("**維生素（13 項）**")
+            v_table = [
+                ("維生素A", f"{vt['vitA_ug']} μg"), ("維生素B1", f"{vt['vitB1_mg']} mg"), ("維生素B2", f"{vt['vitB2_mg']} mg"),
+                ("維生素B3", f"{vt['vitB3_mg']} mg"), ("維生素B5", f"{vt['vitB5_mg']} mg"), ("維生素B6", f"{vt['vitB6_mg']} mg"),
+                ("維生素B7", f"{vt['vitB7_ug']} μg"), ("維生素B9", f"{vt['vitB9_ug']} μg"), ("維生素B12", f"{vt['vitB12_ug']} μg"),
+                ("維生素C", f"{vt['vitC_mg']} mg"), ("維生素D", f"{vt['vitD_ug']} μg"), ("維生素E", f"{vt['vitE_mg']} mg"),
+                ("維生素K", f"{vt['vitK_ug']} μg"),
+            ]
+            st.dataframe(pd.DataFrame(v_table, columns=["維生素", "估算攝取量"]), use_container_width=True, hide_index=True)
+        st.caption("免責聲明：本系統不提供醫療診斷建議，所有營養分析僅供日常減脂參考。")
+
+
+# ============================================================================
+# 子分頁 C：間歇性禁食計時器與瀏覽器鬧鐘
+# ============================================================================
+
+def _render_fasting_alarm_view() -> None:
+    fasting = database.get_setting("fasting", database.DEFAULT_FASTING)
+    st.markdown("### ⏱️ 間歇性禁食計時與和弦鬧鐘")
+    st.caption("倒數計時與鬧鐘鈴聲完全在瀏覽器端執行，不消耗伺服器重算資源。")
+
+    col_timer, col_cfg = st.columns([6, 6], gap="large")
+    with col_timer:
+        # 嵌入輕量 JS 即時倒數與 Web Audio 鬧鐘元件（免外部音檔、零後端耗能）
+        is_active = bool(fasting["is_active"] and fasting["start_time_ms"])
+        start_ms = int(fasting["start_time_ms"] or 0)
+        fast_hours = int(fasting["fast_hours"] or 16)
+        sound_on = "true" if fasting.get("sound_enabled", True) else "false"
+        alarm_on = "true" if fasting.get("alarm_enabled", True) else "false"
+        pre_on = "true" if fasting.get("pre_alarm_15min", True) else "false"
+
+        html_timer = f"""
+        <div style="background:#0F172A;border:1px solid #334155;border-radius:16px;padding:22px;color:#F8FAFC;font-family:sans-serif;text-align:center;">
+          <div style="font-size:13px;color:#38BDF8;font-weight:bold;margin-bottom:6px;">
+            方案：{fasting['plan']} ({fast_hours} 小時禁食)
+          </div>
+          <div id="statusLabel" style="font-size:12px;color:#94A3B8;margin-bottom:4px;">
+            {'計算中...' if is_active else '尚未開始禁食'}
+          </div>
+          <div id="clock" style="font-size:42px;font-family:monospace;font-weight:bold;letter-spacing:2px;margin:6px 0;">
+            {fast_hours:02d}:00:00
+          </div>
+          <div id="stageBox" style="margin:12px 0;padding:10px;border-radius:10px;background:#1E293B;font-size:12px;color:#CBD5E1;">
+            啟動禁食後將即時顯示身體燃脂階段（消化吸收 → 血糖平穩 → 黃金燃脂 → 深度自噬）
+          </div>
+          <div id="alarmBanner" style="display:none;margin:10px 0;padding:10px;border-radius:10px;background:#064E3B;border:1px solid #10B981;color:#A7F3D0;font-weight:bold;font-size:13px;"></div>
+          <button onclick="playChime()" style="margin-top:8px;padding:8px 16px;border-radius:10px;border:1px solid #F59E0B;background:rgba(245,158,11,0.15);color:#FCD34D;font-weight:bold;cursor:pointer;font-size:12px;">
+            🔔 測試鬧鐘和弦鈴聲
+          </button>
+        </div>
+        <script>
+          const isActive = {'true' if is_active else 'false'};
+          const startMs = {start_ms};
+          const targetMs = {fast_hours} * 3600 * 1000;
+          const soundOn = {sound_on};
+          const alarmOn = {alarm_on};
+          const preOn = {pre_on};
+          let endTriggered = false;
+          let preTriggered = false;
+
+          function playChime() {{
+            try {{
+              const Ctx = window.AudioContext || window.webkitAudioContext;
+              const ctx = new Ctx();
+              [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {{
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.15);
+                gain.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.15);
+                gain.gain.exponentialRampToValueAtTime(0.22, ctx.currentTime + i * 0.15 + 0.03);
+                gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.15 + 0.45);
+                osc.connect(gain); gain.connect(ctx.destination);
+                osc.start(ctx.currentTime + i * 0.15);
+                osc.stop(ctx.currentTime + i * 0.15 + 0.5);
+              }});
+            }} catch(e) {{}}
+          }}
+
+          function fmt(sec) {{
+            const s = Math.max(0, Math.floor(sec));
+            const h = String(Math.floor(s / 3600)).padStart(2, '0');
+            const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+            const ss = String(s % 60).padStart(2, '0');
+            return h + ':' + m + ':' + ss;
+          }}
+
+          function tick() {{
+            if (!isActive) return;
+            const now = Date.now();
+            const elapsed = Math.max(0, now - startMs);
+            const rem = Math.max(0, targetMs - elapsed);
+            const hrs = elapsed / 3600000;
+
+            document.getElementById('statusLabel').innerText = rem === 0 ? '🎉 恭喜達成禁食目標！可以開吃囉' : '距離開吃還剩';
+            document.getElementById('clock').innerText = rem === 0 ? fmt(elapsed / 1000) : fmt(rem / 1000);
+
+            let stage = '消化吸收期 (0–4h)：正在消化上一餐營養。';
+            if (hrs >= 16) stage = '深度自噬期 (16h+)：高效燃脂並啟動細胞修復，請多補水與電解質！';
+            else if (hrs >= 12) stage = '🔥 黃金燃脂期 (12–16h)：肝醣耗盡，身體切換為脂肪氧化燃燒模式！';
+            else if (hrs >= 4) stage = '血糖平穩期 (4–12h)：胰島素下降，開始動用肝醣。';
+            document.getElementById('stageBox').innerText = '已空腹 ' + fmt(elapsed / 1000) + ' ｜ ' + stage;
+
+            const banner = document.getElementById('alarmBanner');
+            if (alarmOn && rem === 0 && !endTriggered) {{
+              endTriggered = true;
+              banner.style.display = 'block';
+              banner.innerText = '🔔 開吃鬧鐘響鈴！已完成 ' + {fast_hours} + ' 小時禁食！';
+              if (soundOn) playChime();
+            }} else if (preOn && rem > 0 && rem <= 15 * 60 * 1000 && !preTriggered) {{
+              preTriggered = true;
+              banner.style.display = 'block';
+              banner.innerText = '⏰ 預告：距離開吃剩下不到 15 分鐘，可開始準備高蛋白餐點！';
+              if (soundOn) playChime();
+            }}
+          }}
+          tick();
+          setInterval(tick, 1000);
+        </script>
+        """
+        components.html(html_timer, height=275)
+
+        if not is_active:
+            c_start1, c_start2 = st.columns(2)
+            custom_date = c_start1.date_input("開始日期（若剛吃完可直接按開始）", value=datetime.now().date(), key="fast_sd")
+            custom_time = c_start2.time_input("開始時間", value=datetime.now().time().replace(second=0, microsecond=0), key="fast_st")
+            if st.button("▶️ 立即啟動禁食與鬧鐘", use_container_width=True, type="primary"):
+                dt = datetime.combine(custom_date, custom_time)
+                fasting["is_active"] = True
+                fasting["start_time_ms"] = int(dt.timestamp() * 1000)
+                database.save_setting("fasting", fasting)
+                st.rerun()
+        else:
+            start_dt = datetime.fromtimestamp(start_ms / 1000)
+            end_dt = start_dt + timedelta(hours=fast_hours)
+            st.info(f"開始時間：`{start_dt.strftime('%m/%d %H:%M')}` ｜ 預計開吃鬧鐘：`{end_dt.strftime('%m/%d %H:%M')}`")
+            if st.button("⏹️ 結束本次禁食（開始進食）", use_container_width=True):
+                fasting["is_active"] = False
+                fasting["start_time_ms"] = None
+                database.save_setting("fasting", fasting)
+                st.rerun()
+
+    with col_cfg:
+        st.markdown("#### ⚙️ 斷食方案與鬧鐘提醒設定")
+        plan = st.selectbox(
+            "選擇禁食方案",
+            list(analytics.FASTING_PLANS.keys()) + ["custom"],
+            index=(list(analytics.FASTING_PLANS.keys()) + ["custom"]).index(fasting["plan"])
+            if fasting["plan"] in list(analytics.FASTING_PLANS.keys()) + ["custom"]
+            else 1,
+            format_func=lambda k: analytics.FASTING_PLANS[k]["label"] if k in analytics.FASTING_PLANS else "自訂時數",
+        )
+        default_hrs = analytics.FASTING_PLANS[plan]["fast_hours"] if plan in analytics.FASTING_PLANS else int(fasting["fast_hours"])
+        fast_hrs = st.number_input("禁食時數 (小時)", 4, 72, default_hrs, disabled=(plan != "custom"))
+        alarm_en = st.checkbox("開吃時間到達鬧鐘響鈴", value=bool(fasting["alarm_enabled"]))
+        pre_en = st.checkbox("開吃前 15 分鐘預告提醒", value=bool(fasting["pre_alarm_15min"]))
+        sound_en = st.checkbox("啟用和弦音效鈴聲", value=bool(fasting["sound_enabled"]))
+        daily_str = st.text_input("每日預計開始禁食時間 (HH:MM)", value=str(fasting["daily_start_time"]))
+
+        if st.button("💾 儲存禁食鬧鐘設定", use_container_width=True):
+            fasting.update(
+                {
+                    "plan": plan,
+                    "fast_hours": int(fast_hrs),
+                    "alarm_enabled": alarm_en,
+                    "pre_alarm_15min": pre_en,
+                    "sound_enabled": sound_en,
+                    "daily_start_time": daily_str,
+                }
+            )
+            database.save_setting("fasting", fasting)
+            st.success("已更新禁食鬧鐘設定！")
+            st.rerun()
+
+
+# ============================================================================
+# 模組 4：AI 飲食、每日洞察與禁食鬧鐘總控
+# ============================================================================
+
+def render_diet_fasting_module(api_key: str = "") -> None:
+    goals = database.get_setting("goals", database.DEFAULT_GOALS)
+    st.subheader("🍽️ AI 飲食掃描、每日洞察與禁食鬧鐘")
+
+    top_c1, top_c2 = st.columns([3, 7])
+    selected_date = top_c1.date_input("檢視 / 記錄日期", value=datetime.now().date(), key="diet_date_picker")
+    date_str = selected_date.strftime("%Y-%m-%d")
+    day_meals = database.fetch_meals(date_str)
+
+    tot_cal = round(sum(float(m["calories"]) for m in day_meals))
+    tot_p = round(sum(float(m["protein_g"]) for m in day_meals), 1)
+    tot_c = round(sum(float(m["carbs_g"]) for m in day_meals), 1)
+    tot_f = round(sum(float(m["fat_g"]) for m in day_meals), 1)
+
+    with top_c2:
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("當日熱量", f"{tot_cal} kcal", f"目標 {goals['daily_calories']}")
+        k2.metric("蛋白質", f"{tot_p} g", f"目標 {goals['protein_target']}g")
+        k3.metric("碳水", f"{tot_c} g", f"目標 {goals['carbs_target']}g")
+        k4.metric("脂肪", f"{tot_f} g", f"目標 {goals['fat_target']}g")
+
+    # 子功能按鈕分流（點擊哪個按鈕才執行該子功能）
+    if "diet_sub_view" not in st.session_state:
+        st.session_state["diet_sub_view"] = "log"
+
+    b1, b2, b3 = st.columns(3)
+    if b1.button("📝 飲食記錄（拍照 / AI搜尋 / 微調）", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "log" else "secondary"):
+        st.session_state["diet_sub_view"] = "log"
+        st.rerun()
+    if b2.button("✨ AI 每日營養洞察", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "insight" else "secondary"):
+        st.session_state["diet_sub_view"] = "insight"
+        st.rerun()
+    if b3.button("⏱️ 禁食計時與鬧鐘", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "fasting" else "secondary"):
+        st.session_state["diet_sub_view"] = "fasting"
+        st.rerun()
+
+    st.markdown("---")
+
+    if st.session_state["diet_sub_view"] == "insight":
+        _render_daily_insight_view(date_str, day_meals, goals, api_key)
+        return
+
+    if st.session_state["diet_sub_view"] == "fasting":
+        _render_fasting_alarm_view()
+        return
+
+    # --- 子功能 A：飲食記錄 ---
+    col_in, col_list = st.columns([6, 6], gap="large")
+    with col_in:
+        mc1, mc2 = st.columns(2)
+        meal_type = mc1.selectbox("餐別", analytics.MEAL_TYPES, index=1)
+        meal_time = mc2.time_input("進食時間", value=datetime.now().time().replace(second=0, microsecond=0)).strftime("%H:%M")
+
+        mode = st.radio(
+            "選擇記錄方式",
+            ["📸 直接拍照 / 上傳掃描", "🔍 AI 搜尋食物營養", "🎛️ 手動克數輸入"],
+            horizontal=True,
+        )
+
+        # 模式 1：直接拍照 / 相簿上傳 AI 辨識
+        if mode == "📸 直接拍照 / 上傳掃描":
+            use_cam = st.toggle("開啟即時相機拍攝（平時關閉以節省手機電量）", value=False)
+            img_file = None
+            if use_cam:
+                img_file = st.camera_input("拍攝餐點照片")
+            else:
+                img_file = st.file_uploader("從相簿選擇餐點照片", type=["jpg", "jpeg", "png"])
+
+            if img_file is not None and st.button("✨ 開始 AI 掃描辨識", type="primary", use_container_width=True):
+                with st.spinner("Gemini 視覺模型辨識中..."):
+                    res = ai_service.analyze_food_image(img_file.getvalue(), api_key)
+                    st.session_state["scan_result"] = res
+
+            scan_res = st.session_state.get("scan_result")
+            if scan_res:
+                st.success(f"💡 {scan_res.get('advice', '')}")
+                edited_items = []
+                for idx, it in enumerate(scan_res.get("items", [])):
+                    with st.container(border=True):
+                        edited_items.append(_render_editable_food_card(it, f"scan_{idx}"))
+                if st.button(f"💾 確認並儲存至「{meal_type}」", type="primary", use_container_width=True):
+                    database.add_meal(date_str, meal_type, meal_time, edited_items, scan_res.get("advice", ""))
+                    st.session_state.pop("scan_result", None)
+                    st.success("已儲存拍照餐點！")
+                    st.rerun()
+
+        # 模式 2：AI 搜尋食物營養成分 + 可手動微調克數
+        elif mode == "🔍 AI 搜尋食物營養":
+            q_col1, q_col2 = st.columns([4, 1])
+            query = q_col1.text_input("輸入食物名稱與份量", placeholder="例：7-11 舒肥雞胸肉 1包", key="ai_food_q")
+            if q_col2.button("搜尋", type="primary", use_container_width=True) and query.strip():
+                with st.spinner("AI 查詢營養成分中..."):
+                    st.session_state["searched_food"] = ai_service.search_food_nutrition(query.strip(), api_key)
+
+            # 台灣常用快速按鈕
+            st.caption("快速搜尋常用減脂食物：")
+            tag_cols = st.columns(4)
+            for idx, tag in enumerate(analytics.QUICK_FOOD_TAGS):
+                if tag_cols[idx % 4].button(tag, key=f"qtag_{idx}", use_container_width=True):
+                    with st.spinner(f"查詢「{tag}」..."):
+                        st.session_state["searched_food"] = ai_service.search_food_nutrition(tag, api_key)
+
+            found = st.session_state.get("searched_food")
+            if found:
+                with st.container(border=True):
+                    edited_found = _render_editable_food_card(found, "search_res")
+                    if found.get("advice"):
+                        st.caption(f"💡 {found['advice']}")
+                    sc1, sc2 = st.columns(2)
+                    if sc1.button("➕ 加入待儲存組合", use_container_width=True):
+                        cart = st.session_state.get("meal_cart", [])
+                        cart.append(edited_found)
+                        st.session_state["meal_cart"] = cart
+                        st.session_state.pop("searched_food", None)
+                        st.rerun()
+                    if sc2.button(f"💾 直接存為{meal_type}", type="primary", use_container_width=True):
+                        database.add_meal(date_str, meal_type, meal_time, [edited_found], found.get("advice", ""))
+                        st.session_state.pop("searched_food", None)
+                        st.success("已記錄餐點！")
+                        st.rerun()
+
+            cart = st.session_state.get("meal_cart", [])
+            if cart:
+                with st.container(border=True):
+                    st.markdown(f"**🛒 待儲存組合 ({len(cart)} 項 · 共 {round(sum(i['calories'] for i in cart))} kcal)**")
+                    for idx, ci in enumerate(cart):
+                        st.write(f"- {ci['name']} ({ci['weight_g']}g) — {ci['calories']} kcal · P{ci['protein_g']}/C{ci['carbs_g']}/F{ci['fat_g']}")
+                    cc1, cc2 = st.columns(2)
+                    if cc1.button("清空組合", use_container_width=True):
+                        st.session_state["meal_cart"] = []
+                        st.rerun()
+                    if cc2.button(f"💾 一併存為「{meal_type}」", type="primary", use_container_width=True):
+                        database.add_meal(date_str, meal_type, meal_time, cart, "多項食物組合紀錄")
+                        st.session_state["meal_cart"] = []
+                        st.success("已儲存組合餐點！")
+                        st.rerun()
+
+        # 模式 3：手動克數輸入
+        else:
+            with st.container(border=True):
+                manual_default = {"name": "自訂減脂餐", "weight_g": 150, "protein_g": 25.0, "carbs_g": 20.0, "fat_g": 6.0, "calories": 234}
+                edited_manual = _render_editable_food_card(manual_default, "manual_food")
+                if st.button(f"💾 儲存手動餐點至「{meal_type}」", type="primary", use_container_width=True):
+                    database.add_meal(date_str, meal_type, meal_time, [edited_manual], "手動精準克數紀錄")
+                    st.success("已儲存手動餐點！")
+                    st.rerun()
+
+    # 右側：當日飲食清單 + 編輯 / AI 自然語言微調
+    with col_list:
+        st.markdown(f"#### 📋 {date_str} 飲食紀錄 ({len(day_meals)} 餐)")
+        if not day_meals:
+            st.info("今日尚未記錄任何餐點。")
+        for m in day_meals:
+            with st.container(border=True):
+                h1, h2 = st.columns([7, 3])
+                h1.markdown(f"**{m['meal_type']}** `{m['meal_time']}` · 🔥 **{m['calories']} kcal**")
+                h1.caption(f"蛋白 {m['protein_g']}g · 碳水 {m['carbs_g']}g · 脂肪 {m['fat_g']}g")
+                if h2.button("🗑️ 刪除", key=f"del_m_{m['id']}", use_container_width=True):
+                    database.delete_meal(m["id"])
+                    st.rerun()
+
+                for it in m.get("items", []):
+                    st.write(f"• {it['name']} ({it['weight_g']}g) — {it['calories']} kcal (P{it['protein_g']}/C{it['carbs_g']}/F{it['fat_g']})")
+                if m.get("advice"):
+                    st.caption(f"💡 {m['advice']}")
+
+                # 展開即可手動改克數、AI 搜尋加點、AI 自然語言微調
+                with st.expander("🪄 編輯克數 / AI 自然語言微調 / AI 加點"):
+                    ai_cmd = st.text_input(
+                        "AI 自然語言調整指令（例：地瓜只吃一半，多加一顆茶葉蛋）",
+                        key=f"ai_adj_in_{m['id']}",
+                    )
+                    if st.button("✨ 套用 AI 自然語言調整", key=f"ai_adj_btn_{m['id']}") and ai_cmd.strip():
+                        with st.spinner("AI 重算餐點中..."):
+                            adj = ai_service.adjust_meal_with_ai(m["items"], ai_cmd.strip(), api_key)
+                            database.update_meal(m["id"], m["meal_type"], m["meal_time"], adj["items"], adj.get("advice", m["advice"]))
+                            st.success("已套用 AI 調整！")
+                            st.rerun()
+
+                    add_q = st.text_input("AI 搜尋並加點食物到此餐", key=f"ai_add_in_{m['id']}", placeholder="例：無糖豆漿 1杯")
+                    if st.button("➕ AI 搜尋並加點", key=f"ai_add_btn_{m['id']}") and add_q.strip():
+                        with st.spinner("AI 搜尋中..."):
+                            extra = ai_service.search_food_nutrition(add_q.strip(), api_key)
+                            database.update_meal(m["id"], m["meal_type"], m["meal_time"], m["items"] + [extra], m["advice"])
+                            st.success(f"已加點「{extra['name']}」！")
+                            st.rerun()
+
+                    st.markdown("**手動精細微調克數與營養素：**")
+                    mod_items = []
+                    for i_idx, it in enumerate(m.get("items", [])):
+                        mod_items.append(_render_editable_food_card(it, f"ed_{m['id']}_{i_idx}"))
+                    if st.button("💾 儲存克數修改", key=f"save_ed_{m['id']}", type="primary"):
+                        database.update_meal(m["id"], m["meal_type"], m["meal_time"], mod_items, m["advice"])
+                        st.success("已儲存修改！")
+                        st.rerun()
