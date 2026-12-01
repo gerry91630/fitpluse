@@ -495,6 +495,21 @@ def render_settings_page() -> None:
         if db_stat["ok"] and db_stat["mode"] == "supabase":
             st.success(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
         elif not db_stat["ok"]:
+            st.error(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
+        else:
+            st.info(f"**{db_stat['label']}**\n\n{db_stat['detail']}")
+
+        with _hrow("fp_row_db_actions"):
+            d1, d2 = st.columns(2)
+            if d1.button("🔄 重新檢測連線", use_container_width=True, key="set_recheck_db"):
+                database.clear_cache()
+                st.session_state["db_status_cache"] = database.check_db_status()
+                st.rerun()
+            if d2.button("🧪 載入範例資料", use_container_width=True, key="set_load_sample"):
+                res = database.load_sample_data()
+                st.success(f"已載入 {res['added']} 筆範例資料！")
+                st.rerun()
+
     # Gemini API Key 設定與狀態檢測
     with st.container(border=True):
         st.markdown("#### ✨ Gemini AI 金鑰設定")
@@ -565,14 +580,12 @@ def render_settings_page() -> None:
             st.download_button(
                 label="⬇️ 下載 JSON 備份檔",
                 data=st.session_state["backup_json_ready"],
-                file_name=f"fitpulse_backup_{datetime.now().strftime('%Y%m%d')}.json",
+                file_name=f"fitpulse_backup_{_now_tw().strftime('%Y%m%d')}.json",
                 mime="application/json",
                 use_container_width=True,
             )
 
 
-# ============================================================================
-# 5. 頂部輕量品牌列 ＋ 主路由 ＋ 固定底部導覽列
 # ============================================================================
 # 5. 頂部輕量品牌列 ＋ 主路由 ＋ 懸浮底部導覽列
 # ============================================================================
