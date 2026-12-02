@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
+import ai_service
 import analytics
 import database
 import views_activity_diet
@@ -293,6 +294,181 @@ st.markdown(
         color: #BE123C;
         border: 1px solid #FECDD3;
     }
+
+    /* AI 食物分析結果專屬樣式（對應附圖：頂部照片＋圓角白底卡片＋4色營養卡＋單行清單＋藍色主按鈕） */
+    .fp-scan-hero {
+        width: 100%;
+        height: 215px;
+        border-radius: 20px 20px 0 0;
+        overflow: hidden;
+        position: relative;
+        background: #1F2937;
+    }
+    .fp-scan-hero img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+    }
+    .st-key-fp_scan_sheet {
+        background-color: #FFFFFF !important;
+        border: 1px solid #E5E7EB !important;
+        border-radius: 24px 24px 20px 20px !important;
+        margin-top: -26px !important;
+        position: relative !important;
+        z-index: 5 !important;
+        padding: 20px 18px 18px 18px !important;
+        box-shadow: 0 -6px 24px rgba(15, 23, 42, 0.08) !important;
+    }
+    .fp-macro-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+        margin: 12px 0 18px 0;
+    }
+    .fp-macro-card {
+        border-radius: 12px;
+        padding: 10px 8px;
+        text-align: left;
+    }
+    .fp-macro-card.cal { background-color: #EAF2FF; }
+    .fp-macro-card.carb { background-color: #E7F8D8; }
+    .fp-macro-card.prot { background-color: #FDECE2; }
+    .fp-macro-card.fat { background-color: #FEF6D6; }
+    .fp-macro-label {
+        font-size: 0.72rem;
+        color: #4B5563;
+        font-weight: 500;
+        margin-bottom: 4px;
+    }
+    .fp-macro-val {
+        font-size: 0.96rem;
+        font-weight: 800;
+        color: #0F172A;
+        white-space: nowrap;
+    }
+    @media (max-width: 420px) {
+        .fp-macro-card { padding: 8px 6px; }
+        .fp-macro-val { font-size: 0.85rem; }
+    }
+
+    /* 標題列與單行食材列：左側彈性撐滿，右側固定窄按鈕（手機不換行） */
+    .st-key-fp_title_line [data-testid="stHorizontalBlock"],
+    [class*="st-key-fp_item_line_"] [data-testid="stHorizontalBlock"] {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        align-items: center !important;
+        gap: 6px !important;
+    }
+    .st-key-fp_title_line [data-testid="stHorizontalBlock"] > div:first-child,
+    [class*="st-key-fp_item_line_"] [data-testid="stHorizontalBlock"] > div:first-child {
+        flex: 1 1 auto !important;
+        min-width: 0 !important;
+        width: auto !important;
+    }
+    .st-key-fp_title_line [data-testid="stHorizontalBlock"] > div:last-child,
+    [class*="st-key-fp_item_line_"] [data-testid="stHorizontalBlock"] > div:last-child {
+        flex: 0 0 36px !important;
+        min-width: 36px !important;
+        max-width: 36px !important;
+        width: 36px !important;
+    }
+    .st-key-fp_title_line .stButton > button {
+        width: 32px !important;
+        height: 32px !important;
+        min-height: 32px !important;
+        padding: 0 !important;
+        border-radius: 999px !important;
+        background-color: #F3F4F6 !important;
+        border: none !important;
+        color: #6B7280 !important;
+    }
+    [class*="st-key-fp_item_line_"] {
+        border-bottom: 1px solid #F3F4F6 !important;
+        padding: 2px 0 !important;
+    }
+    [class*="st-key-fp_item_line_"] .stButton > button {
+        width: 32px !important;
+        height: 32px !important;
+        min-height: 32px !important;
+        padding: 0 !important;
+        border: none !important;
+        background-color: transparent !important;
+        color: #9CA3AF !important;
+        font-size: 1.15rem !important;
+    }
+    [class*="st-key-fp_item_line_"] .stButton > button p {
+        color: #9CA3AF !important;
+        font-size: 1.15rem !important;
+    }
+    .fp-food-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 2px;
+    }
+    .fp-food-name {
+        font-size: 0.96rem;
+        font-weight: 700;
+        color: #111827;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .fp-food-meta {
+        font-size: 0.88rem;
+        color: #6B7280;
+        font-weight: 500;
+        white-space: nowrap;
+    }
+
+    /* 虛線「＋ 更多食物」按鈕 */
+    .st-key-fp_btn_add_more .stButton > button {
+        border: 1.5px dashed #CBD5E1 !important;
+        border-radius: 16px !important;
+        background-color: #FFFFFF !important;
+        color: #374151 !important;
+        padding: 0.72rem 1rem !important;
+        font-size: 0.92rem !important;
+        font-weight: 600 !important;
+    }
+    .st-key-fp_btn_add_more .stButton > button p {
+        color: #374151 !important;
+    }
+
+    /* 細緻 AI 修正提示連結按鈕 */
+    .st-key-fp_btn_fix_link .stButton > button {
+        border: none !important;
+        background-color: transparent !important;
+        color: #1D74F5 !important;
+        font-size: 0.8rem !important;
+        padding: 0.25rem 0.5rem !important;
+    }
+    .st-key-fp_btn_fix_link .stButton > button p {
+        color: #1D74F5 !important;
+    }
+
+    /* 醒目藍色圓角「保存到餐點」主按鈕 */
+    .st-key-fp_btn_save_blue .stButton > button {
+        background-color: #1D74F5 !important;
+        border: 1px solid #1D74F5 !important;
+        color: #FFFFFF !important;
+        border-radius: 999px !important;
+        padding: 0.72rem 1.2rem !important;
+        font-size: 0.98rem !important;
+        font-weight: 700 !important;
+        box-shadow: 0 4px 14px rgba(29, 116, 245, 0.28) !important;
+    }
+    .st-key-fp_btn_save_blue .stButton > button p {
+        color: #FFFFFF !important;
+        font-size: 0.98rem !important;
+    }
+    .st-key-fp_btn_save_blue .stButton > button:hover {
+        background-color: #155FD1 !important;
+        border-color: #155FD1 !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -527,14 +703,21 @@ def render_settings_page() -> None:
 
         st.markdown(
             "👉 免費申請教學：前往 [Google AI Studio (aistudio.google.com/apikey)](https://aistudio.google.com/apikey) "
-            "登入 Google 帳號 ➔ 點 **Create API key** ➔ 複製 `AIzaSy...` 開頭的金鑰，貼到下方或寫入 Streamlit Cloud Secrets 的 `GEMINI_API_KEY` 即可永久生效。"
+            "登入 Google 帳號 ➔ 點 **Create API key** ➔ 複製 `AQ.` 或 `AIzaSy...` 開頭的金鑰，貼到下方或寫入 Streamlit Cloud Secrets 的 `GEMINI_API_KEY` 即可永久生效。"
         )
         st.text_input(
             "臨時輸入 API Key（重整網頁後會清除；建議存入 Streamlit Secrets 永久保存）",
             type="password",
             key="runtime_api_key",
-            placeholder="AIzaSy...",
+            placeholder="AQ.... 或 AIzaSy...",
         )
+        if st.button("🧪 測試 Gemini AI 連線", use_container_width=True, key="set_test_gemini"):
+            with st.spinner("正在測試 Gemini API 端點與最新可用模型..."):
+                test_res = ai_service.test_gemini_connection(st.session_state.get("runtime_api_key", ""))
+            if test_res["ok"]:
+                st.success(f"🎉 {test_res['message']}")
+            else:
+                st.error(f"❌ 測試失敗：{test_res['message']}")
 
     # 個人減脂目標
     with st.container(border=True):
