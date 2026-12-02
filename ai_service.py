@@ -119,6 +119,11 @@ def _compress_image_to_b64(img_bytes: bytes, max_width: int = 800) -> str:
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
+def compress_image_b64(img_bytes: bytes, max_width: int = 900) -> str:
+    """提供外部畫面顯示餐點 Hero 縮圖使用的壓縮 Base64 介面。"""
+    return _compress_image_to_b64(img_bytes, max_width=max_width)
+
+
 def _extract_json_from_response(data: Dict[str, Any]) -> Dict[str, Any]:
     """安全解析 Gemini 4 / Gemini 3 回應（自動略過 Gemini 4 內建的 thought 思考區塊）。"""
     resp_parts = data["candidates"][0]["content"]["parts"]
@@ -255,11 +260,12 @@ def local_food_fallback(query: str) -> Dict[str, Any]:
 # ============================================================================
 
 def analyze_food_image(img_bytes: bytes, api_key: str = "") -> Dict[str, Any]:
-    """拍照或相簿照片辨識餐點內容與三大營養素。"""
+    """拍照或相簿照片辨識餐點總名稱、單項食材與三大營養素。"""
     try:
         b64 = _compress_image_to_b64(img_bytes, 768)
-        prompt = """你是台灣專業減脂營養師。請分析這張餐點照片，辨識每一道食物與台灣常見份量，回傳繁體中文嚴格 JSON：
+        prompt = """你是台灣專業減脂營養師。請分析這張餐點照片，先為整份餐點取一個自然簡潔的中文總稱（例如「香煎雞腿排配滷牛肚與炒白菜定食」），再逐一辨識每一道食物與台灣常見份量，回傳繁體中文嚴格 JSON：
 {
+  "meal_title": "整份餐點的中文名稱",
   "items": [
     {"name": "食物名稱", "weight_g": 120, "calories": 180, "protein_g": 24.0, "carbs_g": 5.0, "fat_g": 6.0}
   ],
@@ -271,10 +277,14 @@ def analyze_food_image(img_bytes: bytes, api_key: str = "") -> Dict[str, Any]:
         )
         if not res.get("items"):
             raise ValueError("AI 未辨識到餐點項目")
+        if not res.get("meal_title"):
+            names = [str(it.get("name", "")).strip() for it in res["items"][:3] if it.get("name")]
+            res["meal_title"] = "配".join(names) + "定食" if names else "今日餐點分析"
         return res
     except Exception as e:
         err_msg = _sanitize_error(str(e), _resolve_api_key(api_key))
         return {
+            "meal_title": "香煎雞胸肉五穀飯定食 (範例估算)",
             "items": [
                 {"name": "香煎雞胸肉 (範例估算)", "weight_g": 140, "calories": 215, "protein_g": 32.0, "carbs_g": 2.0, "fat_g": 8.0},
                 {"name": "五穀飯", "weight_g": 120, "calories": 195, "protein_g": 4.5, "carbs_g": 41.0, "fat_g": 1.2},
