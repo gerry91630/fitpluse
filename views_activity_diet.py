@@ -469,215 +469,215 @@ def _render_fasting_alarm_view() -> None:
         </div>
         <script>
           const isActive = {'true' if is_active else 'false'};
-          const startMs = {start_ms};
-          const targetMs = {fast_hours} * 3600 * 1000;
-          const soundOn = {sound_on};
-          const alarmOn = {alarm_on};
-          const preOn = {pre_on};
-          let endTriggered = false;
-          let preTriggered = false;
-
-          function playChime() {{
-            try {{
-              const Ctx = window.AudioContext || window.webkitAudioContext;
-              const ctx = new Ctx();
-              [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {{
-                const osc = ctx.createOscillator();
-                const gain = ctx.createGain();
-                osc.type = 'sine';
-                osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.15);
-                gain.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.15);
-                gain.gain.exponentialRampToValueAtTime(0.22, ctx.currentTime + i * 0.15 + 0.03);
-                gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.15 + 0.45);
-                osc.connect(gain); gain.connect(ctx.destination);
-                osc.start(ctx.currentTime + i * 0.15);
-                osc.stop(ctx.currentTime + i * 0.15 + 0.5);
-              }});
-            }} catch(e) {{}}
-          }}
-
-          function fmt(sec) {{
-            const s = Math.max(0, Math.floor(sec));
-            const h = String(Math.floor(s / 3600)).padStart(2, '0');
-            const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
-            const ss = String(s % 60).padStart(2, '0');
-            return h + ':' + m + ':' + ss;
-          }}
-
-          function tick() {{
-            if (!isActive) return;
-            const now = Date.now();
-            const elapsed = Math.max(0, now - startMs);
-            const rem = Math.max(0, targetMs - elapsed);
-            const hrs = elapsed / 3600000;
-
-            document.getElementById('statusLabel').innerText = rem === 0 ? '🎉 恭喜達成禁食目標！可以開吃囉' : '距離開吃還剩';
-            document.getElementById('clock').innerText = rem === 0 ? fmt(elapsed / 1000) : fmt(rem / 1000);
-
-            let stage = '消化吸收期 (0–4h)：正在消化上一餐營養。';
-            if (hrs >= 16) stage = '深度自噬期 (16h+)：高效燃脂並啟動細胞修復，請多補水與電解質！';
-            else if (hrs >= 12) stage = '🔥 黃金燃脂期 (12–16h)：肝醣耗盡，身體切換為脂肪氧化燃燒模式！';
-            else if (hrs >= 4) stage = '血糖平穩期 (4–12h)：胰島素下降，開始動用肝醣。';
-            document.getElementById('stageBox').innerText = '已空腹 ' + fmt(elapsed / 1000) + ' ｜ ' + stage;
-
-            const banner = document.getElementById('alarmBanner');
-            if (alarmOn && rem === 0 && !endTriggered) {{
-              endTriggered = true;
-              banner.style.display = 'block';
-              banner.innerText = '🔔 開吃鬧鐘響鈴！已完成 ' + {fast_hours} + ' 小時禁食！';
-              if (soundOn) playChime();
-            }} else if (preOn && rem > 0 && rem <= 15 * 60 * 1000 && !preTriggered) {{
-              preTriggered = true;
-              banner.style.display = 'block';
-              banner.innerText = '⏰ 預告：距離開吃剩下不到 15 分鐘，可開始準備高蛋白餐點！';
-              if (soundOn) playChime();
-            }}
-          }}
-          tick();
-          setInterval(tick, 1000);
-        </script>
-        """
-        components.html(html_timer, height=275)
-
-        if not is_active:
-            c_start1, c_start2 = st.columns(2)
-            custom_date = c_start1.date_input("開始日期（若剛吃完可直接按開始）", value=datetime.now().date(), key="fast_sd")
-            custom_time = c_start2.time_input("開始時間", value=datetime.now().time().replace(second=0, microsecond=0), key="fast_st")
-            if st.button("▶️ 立即啟動禁食與鬧鐘", use_container_width=True, type="primary"):
-                dt = datetime.combine(custom_date, custom_time)
-                fasting["is_active"] = True
-                fasting["start_time_ms"] = int(dt.timestamp() * 1000)
-                database.save_setting("fasting", fasting)
-                st.rerun()
-        else:
-            start_dt = datetime.fromtimestamp(start_ms / 1000)
-            end_dt = start_dt + timedelta(hours=fast_hours)
-            st.info(f"開始時間：`{start_dt.strftime('%m/%d %H:%M')}` ｜ 預計開吃鬧鐘：`{end_dt.strftime('%m/%d %H:%M')}`")
-            if st.button("⏹️ 結束本次禁食（開始進食）", use_container_width=True):
-                fasting["is_active"] = False
-                fasting["start_time_ms"] = None
-                database.save_setting("fasting", fasting)
-                st.rerun()
-
-    with col_cfg:
-        st.markdown("#### ⚙️ 斷食方案與鬧鐘提醒設定")
-        plan = st.selectbox(
-            "選擇禁食方案",
-            list(analytics.FASTING_PLANS.keys()) + ["custom"],
-            index=(list(analytics.FASTING_PLANS.keys()) + ["custom"]).index(fasting["plan"])
-            if fasting["plan"] in list(analytics.FASTING_PLANS.keys()) + ["custom"]
-            else 1,
-            format_func=lambda k: analytics.FASTING_PLANS[k]["label"] if k in analytics.FASTING_PLANS else "自訂時數",
-        )
-        default_hrs = analytics.FASTING_PLANS[plan]["fast_hours"] if plan in analytics.FASTING_PLANS else int(fasting["fast_hours"])
-        fast_hrs = st.number_input("禁食時數 (小時)", 4, 72, default_hrs, disabled=(plan != "custom"))
-        alarm_en = st.checkbox("開吃時間到達鬧鐘響鈴", value=bool(fasting["alarm_enabled"]))
-        pre_en = st.checkbox("開吃前 15 分鐘預告提醒", value=bool(fasting["pre_alarm_15min"]))
-        sound_en = st.checkbox("啟用和弦音效鈴聲", value=bool(fasting["sound_enabled"]))
-        daily_str = st.text_input("每日預計開始禁食時間 (HH:MM)", value=str(fasting["daily_start_time"]))
-
-        if st.button("💾 儲存禁食鬧鐘設定", use_container_width=True):
-            fasting.update(
-                {
-                    "plan": plan,
-                    "fast_hours": int(fast_hrs),
-                    "alarm_enabled": alarm_en,
-                    "pre_alarm_15min": pre_en,
-                    "sound_enabled": sound_en,
-                    "daily_start_time": daily_str,
-                }
-            )
-            database.save_setting("fasting", fasting)
-            st.success("已更新禁食鬧鐘設定！")
-            st.rerun()
-
-
-# ============================================================================
-# 模組 4：AI 飲食、每日洞察與禁食鬧鐘總控
-# ============================================================================
-
-def render_diet_fasting_module(api_key: str = "") -> None:
-    goals = database.get_setting("goals", database.DEFAULT_GOALS)
-
-    with st.container(border=True):
-        top_c1, top_c2 = st.columns([4, 6])
-        selected_date = top_c1.date_input("檢視 / 記錄日期", value=datetime.now().date(), key="diet_date_picker")
-        date_str = selected_date.strftime("%Y-%m-%d")
-        day_meals = database.fetch_meals(date_str)
-
-        tot_cal = round(sum(float(m["calories"]) for m in day_meals))
-        tot_p = round(sum(float(m["protein_g"]) for m in day_meals), 1)
-        tot_c = round(sum(float(m["carbs_g"]) for m in day_meals), 1)
-        tot_f = round(sum(float(m["fat_g"]) for m in day_meals), 1)
-
-        with top_c2:
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("熱量", f"{tot_cal}", f"目標 {goals['daily_calories']}")
-            k2.metric("蛋白", f"{tot_p}g", f"{goals['protein_target']}g")
-            k3.metric("碳水", f"{tot_c}g", f"{goals['carbs_target']}g")
-            k4.metric("脂肪", f"{tot_f}g", f"{goals['fat_target']}g")
-
-        if "diet_sub_view" not in st.session_state:
-            st.session_state["diet_sub_view"] = "log"
-        with _hrow("fp_row_diet_sub"):
-            b1, b2, b3 = st.columns(3)
-            if b1.button("📝 記飲食", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "log" else "secondary", key="d_sub_log"):
-                st.session_state["diet_sub_view"] = "log"
-                st.rerun()
-            if b2.button("✨ 日洞察", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "insight" else "secondary", key="d_sub_ins"):
-                st.session_state["diet_sub_view"] = "insight"
-                st.rerun()
-            if b3.button("⏱️ 禁食鐘", use_container_width=True, type="primary" if st.session_state["diet_sub_view"] == "fasting" else "secondary", key="d_sub_fast"):
-                st.session_state["diet_sub_view"] = "fasting"
-                st.rerun()
-
-    if st.session_state["diet_sub_view"] == "insight":
-        _render_daily_insight_view(date_str, day_meals, goals, api_key)
-        return
-
-    if st.session_state["diet_sub_view"] == "fasting":
-        _render_fasting_alarm_view()
-        return
-
-    # --- 子功能 A：飲食記錄（支援從首頁直接切到拍照或搜尋模式） ---
-    mode_options = ["📸 直接拍照 / 上傳掃描", "🔍 AI 搜尋食物營養", "🎛️ 手動克數輸入"]
-    default_mode_idx = st.session_state.pop("diet_mode_jump", None)
-    if default_mode_idx is not None:
-        st.session_state["diet_record_mode"] = mode_options[default_mode_idx]
-
-    with st.container(border=True):
-        mc1, mc2 = st.columns(2)
-        meal_type = mc1.selectbox("餐別", analytics.MEAL_TYPES, index=1)
-        meal_time = mc2.time_input("進食時間", value=datetime.now().time().replace(second=0, microsecond=0)).strftime("%H:%M")
-
-        mode = st.radio(
-            "選擇記錄方式",
-            mode_options,
-            horizontal=True,
-            key="diet_record_mode",
-        )
-
-        # 模式 1：直接拍照 / 相簿上傳 AI 辨識
+        # 模式 1：直接拍照 / 相簿上傳 AI 辨識（升級附圖同款卡片視覺）
         if mode == "📸 直接拍照 / 上傳掃描":
-            use_cam = st.toggle("開啟即時相機拍攝（平時關閉省電）", value=False)
-            img_file = st.camera_input("拍攝餐點照片") if use_cam else st.file_uploader("從相簿選擇餐點照片", type=["jpg", "jpeg", "png"])
-
-            if img_file is not None and st.button("✨ 開始 AI 掃描辨識", type="primary", use_container_width=True):
-                with st.spinner("Gemini 視覺模型辨識中..."):
-                    st.session_state["scan_result"] = ai_service.analyze_food_image(img_file.getvalue(), api_key)
-
             scan_res = st.session_state.get("scan_result")
-            if scan_res:
-                st.success(f"💡 {scan_res.get('advice', '')}")
-                edited_items = []
-                for idx, it in enumerate(scan_res.get("items", [])):
-                    with st.container(border=True):
-                        edited_items.append(_render_editable_food_card(it, f"scan_{idx}"))
-                if st.button(f"💾 確認並儲存至「{meal_type}」", type="primary", use_container_width=True):
-                    database.add_meal(date_str, meal_type, meal_time, edited_items, scan_res.get("advice", ""))
-                    st.session_state.pop("scan_result", None)
-                    st.success("已儲存拍照餐點！")
+
+            if not scan_res:
+                use_cam = st.toggle("開啟即時相機拍攝（平時關閉省電）", value=False)
+                img_file = st.camera_input("拍攝餐點照片") if use_cam else st.file_uploader("從相簿選擇餐點照片", type=["jpg", "jpeg", "png"])
+
+                if img_file is not None and st.button("✨ 開始 AI 掃描辨識", type="primary", use_container_width=True):
+                    raw_bytes = img_file.getvalue()
+                    with st.spinner("Gemini 視覺模型辨識中..."):
+                        res = ai_service.analyze_food_image(raw_bytes, api_key)
+                        st.session_state["scan_result"] = res
+                        st.session_state["scan_img_b64"] = ai_service.compress_image_b64(raw_bytes, 900)
+                        st.session_state["scan_edit_idx"] = None
+                        st.session_state["scan_edit_title"] = False
+                        st.session_state["scan_show_add"] = False
+                        st.session_state["scan_show_fix"] = False
+                        st.session_state["scan_rev"] = st.session_state.get("scan_rev", 0) + 1
                     st.rerun()
+            else:
+                items = scan_res.get("items", [])
+                scan_rev = st.session_state.get("scan_rev", 1)
+                img_b64 = st.session_state.get("scan_img_b64", "")
+                meal_title = str(scan_res.get("meal_title") or "餐點營養分析")
+
+                # 頂部餐點照片（Hero Banner）
+                if img_b64:
+                    st.markdown(
+                        f'<div class="fp-scan-hero"><img src="data:image/jpeg;base64,{img_b64}" alt="餐點照片" /></div>',
+                        unsafe_allow_html=True,
+                    )
+
+                # 覆蓋於照片下緣的潔白圓角結果卡片
+                with _hrow("fp_scan_sheet"):
+                    # 1. 餐點名稱列 ＋ 右側編輯鉛筆按鈕
+                    with _hrow("fp_title_line"):
+                        t_l, t_r = st.columns([9, 1])
+                        t_l.markdown(
+                            f'<div style="font-size:1.22rem;font-weight:800;color:#111827;line-height:1.35;">{meal_title}</div>',
+                            unsafe_allow_html=True,
+                        )
+                        if t_r.button("✎", key="scan_toggle_title_btn", help="修改餐點名稱"):
+                            st.session_state["scan_edit_title"] = not st.session_state.get("scan_edit_title", False)
+                            st.rerun()
+
+                    if st.session_state.get("scan_edit_title", False):
+                        nt_c1, nt_c2 = st.columns([4, 1])
+                        new_title = nt_c1.text_input("修改餐點名稱", value=meal_title, label_visibility="collapsed", key=f"scan_title_in_{scan_rev}")
+                        if nt_c2.button("確認", key="scan_title_ok", type="primary", use_container_width=True):
+                            scan_res["meal_title"] = new_title.strip() or meal_title
+                            st.session_state["scan_result"] = scan_res
+                            st.session_state["scan_edit_title"] = False
+                            st.rerun()
+
+                    # 2. 四張馬卡龍色營養總覽卡片（卡路里 / 碳水 / 蛋白質 / 脂肪）
+                    sum_cal = round(sum(float(i.get("calories") or 0) for i in items))
+                    sum_carb = round(sum(float(i.get("carbs_g") or 0) for i in items), 1)
+                    sum_prot = round(sum(float(i.get("protein_g") or 0) for i in items), 1)
+                    sum_fat = round(sum(float(i.get("fat_g") or 0) for i in items), 1)
+
+                    st.markdown(
+                        f"""
+                        <div class="fp-macro-grid">
+                          <div class="fp-macro-card cal">
+                            <div class="fp-macro-label">卡路里</div>
+                            <div class="fp-macro-val">{sum_cal} kcal</div>
+                          </div>
+                          <div class="fp-macro-card carb">
+                            <div class="fp-macro-label">碳水</div>
+                            <div class="fp-macro-val">{sum_carb:.1f} g</div>
+                          </div>
+                          <div class="fp-macro-card prot">
+                            <div class="fp-macro-label">蛋白質</div>
+                            <div class="fp-macro-val">{sum_prot:.1f} g</div>
+                          </div>
+                          <div class="fp-macro-card fat">
+                            <div class="fp-macro-label">脂肪</div>
+                            <div class="fp-macro-val">{sum_fat:.1f} g</div>
+                          </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+                    # 3. 單行清爽食材清單（點擊右側「›」展開該項克數與營養微調）
+                    editing_idx = st.session_state.get("scan_edit_idx")
+                    live_edited_item = None
+
+                    for idx, it in enumerate(items):
+                        it_name = str(it.get("name", "未命名食物"))
+                        it_cal = round(float(it.get("calories") or 0))
+                        it_w = float(it.get("weight_g") or 0)
+
+                        with _hrow(f"fp_item_line_{idx}"):
+                            row_l, row_r = st.columns([9, 1])
+                            row_l.markdown(
+                                f'<div class="fp-food-row"><span class="fp-food-name">{it_name}</span>'
+                                f'<span class="fp-food-meta">{it_cal} kcal / {it_w:.1f} g</span></div>',
+                                unsafe_allow_html=True,
+                            )
+                            chevron = "⌄" if editing_idx == idx else "›"
+                            if row_r.button(chevron, key=f"scan_item_btn_{scan_rev}_{idx}", help="調整克數或刪除"):
+                                st.session_state["scan_edit_idx"] = None if editing_idx == idx else idx
+                                st.rerun()
+
+                        if editing_idx == idx:
+                            with st.container(border=True):
+                                live_edited_item = _render_editable_food_card(it, f"scan_ed_{scan_rev}_{idx}")
+                                with _hrow(f"fp_row_scan_ed_act_{idx}"):
+                                    ec1, ec2 = st.columns(2)
+                                    if ec1.button("✓ 套用修改", key=f"scan_apply_{scan_rev}_{idx}", type="primary", use_container_width=True):
+                                        items[idx] = live_edited_item
+                                        scan_res["items"] = items
+                                        st.session_state["scan_result"] = scan_res
+                                        st.session_state["scan_edit_idx"] = None
+                                        st.session_state["scan_rev"] = scan_rev + 1
+                                        st.rerun()
+                                    if ec2.button("🗑️ 移除此項", key=f"scan_rm_{scan_rev}_{idx}", use_container_width=True):
+                                        items.pop(idx)
+                                        scan_res["items"] = items
+                                        st.session_state["scan_result"] = scan_res
+                                        st.session_state["scan_edit_idx"] = None
+                                        st.session_state["scan_rev"] = scan_rev + 1
+                                        st.rerun()
+
+                    if scan_res.get("advice"):
+                        st.caption(f"💡 {scan_res['advice']}")
+
+                    st.write("")
+
+                    # 4. 虛線「⊕ 更多食物」按鈕與展開加點面板
+                    with _hrow("fp_btn_add_more"):
+                        if st.button("⊕ 更多食物", key="scan_more_food_btn", use_container_width=True):
+                            st.session_state["scan_show_add"] = not st.session_state.get("scan_show_add", False)
+                            st.rerun()
+
+                    if st.session_state.get("scan_show_add", False):
+                        with st.container(border=True):
+                            add_t1, add_t2 = st.tabs(["🔍 AI 搜尋加點", "✍️ 手動輸入"])
+                            with add_t1:
+                                q_add = st.text_input("輸入食物名稱與份量", placeholder="例：無糖豆漿 1杯、茶葉蛋 1顆", key=f"scan_add_q_{scan_rev}")
+                                if st.button("✨ AI 查詢並加入", key="scan_add_ai_btn", type="primary", use_container_width=True) and q_add.strip():
+                                    with st.spinner("AI 查詢營養成分中..."):
+                                        extra_it = ai_service.search_food_nutrition(q_add.strip(), api_key)
+                                    items.append(extra_it)
+                                    scan_res["items"] = items
+                                    st.session_state["scan_result"] = scan_res
+                                    st.session_state["scan_show_add"] = False
+                                    st.session_state["scan_rev"] = scan_rev + 1
+                                    st.rerun()
+                            with add_t2:
+                                custom_new = _render_editable_food_card(
+                                    {"name": "新食材", "weight_g": 100, "protein_g": 10.0, "carbs_g": 10.0, "fat_g": 3.0, "calories": 107},
+                                    f"scan_add_man_{scan_rev}",
+                                )
+                                if st.button("➕ 加入清單", key="scan_add_man_btn", type="primary", use_container_width=True):
+                                    items.append(custom_new)
+                                    scan_res["items"] = items
+                                    st.session_state["scan_result"] = scan_res
+                                    st.session_state["scan_show_add"] = False
+                                    st.session_state["scan_rev"] = scan_rev + 1
+                                    st.rerun()
+
+                    # 5. AI 快速修正連結（「看到什麼不對勁了嗎？讓我們知道」）
+                    with _hrow("fp_btn_fix_link"):
+                        if st.button("看到什麼不對勁了嗎？讓我們知道 ✎", key="scan_fix_toggle", use_container_width=True):
+                            st.session_state["scan_show_fix"] = not st.session_state.get("scan_show_fix", False)
+                            st.rerun()
+
+                    if st.session_state.get("scan_show_fix", False):
+                        with st.container(border=True):
+                            fix_cmd = st.text_input(
+                                "告訴 AI 哪裡需要修正",
+                                placeholder="例：把石斑魚改成香煎雞腿排，白飯只吃一半",
+                                key=f"scan_fix_in_{scan_rev}",
+                            )
+                            if st.button("✨ 立即由 AI 修正", key="scan_fix_run", type="primary", use_container_width=True) and fix_cmd.strip():
+                                with st.spinner("AI 重新修正餐點中..."):
+                                    adj = ai_service.adjust_meal_with_ai(items, fix_cmd.strip(), api_key)
+                                scan_res["items"] = adj.get("items", items)
+                                scan_res["advice"] = adj.get("advice", scan_res.get("advice", ""))
+                                st.session_state["scan_result"] = scan_res
+                                st.session_state["scan_show_fix"] = False
+                                st.session_state["scan_edit_idx"] = None
+                                st.session_state["scan_rev"] = scan_rev + 1
+                                st.rerun()
+
+                    # 6. 醒目藍色圓角「保存到餐點」主按鈕
+                    with _hrow("fp_btn_save_blue"):
+                        if st.button("保存到餐點", key="scan_save_meal_btn", use_container_width=True):
+                            final_items = list(items)
+                            if editing_idx is not None and live_edited_item is not None and 0 <= editing_idx < len(final_items):
+                                final_items[editing_idx] = live_edited_item
+                            if not final_items:
+                                st.warning("清單內沒有食材，請先新增至少一項食物！")
+                            else:
+                                raw_adv = scan_res.get("advice", "")
+                                full_advice = f"【{meal_title}】{raw_adv}" if meal_title else raw_adv
+                                database.add_meal(date_str, meal_type, meal_time, final_items, full_advice)
+                                for k in ("scan_result", "scan_img_b64", "scan_edit_idx", "scan_edit_title", "scan_show_add", "scan_show_fix"):
+                                    st.session_state.pop(k, None)
+                                st.success(f"已保存「{meal_title}」至 {meal_type}！")
+                                st.rerun()
+
+                    if st.button("← 放棄並重新拍照 / 選圖", key="scan_reset_btn", use_container_width=True):
+                        for k in ("scan_result", "scan_img_b64", "scan_edit_idx", "scan_edit_title", "scan_show_add", "scan_show_fix"):
+                            st.session_state.pop(k, None)
+                        st.rerun()
 
         # 模式 2：AI 搜尋食物營養成分 + 可手動微調克數
         elif mode == "🔍 AI 搜尋食物營養":
